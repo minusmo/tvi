@@ -21,6 +21,7 @@ import {
   getBufferById,
   getVisualRange,
 } from "./editor.ts"
+import { charEnd, charWidth, displayColumn } from "./text.ts"
 import { fileIcon, formatDisplayPath } from "./fs.ts"
 import { tokenColor, tokenizeLine } from "./highlight.ts"
 import { getTheme } from "./themes.ts"
@@ -79,6 +80,8 @@ const HELP_LINES = [
   "",
   "=== EX COMMANDS ===",
   "  :w [file]  :q  :q!  :wq  :qa!    Save / Quit",
+  "  :wa  :wqa                        Save all / Save all and quit",
+  "  :w!  :e!                         Overwrite / Reload a changed file",
   "  :e <file>  :enew                 Open file / New buffer",
   "  :vsp [file]  :sp [file]          Vertical / Horizontal split",
   "  :%s/old/new/g   :s/old/new/gi    Search & Replace",
@@ -553,19 +556,24 @@ function renderEditorPane(
 
     // Render characters / tokens cleanly with scrollLeft, visual, search, and bracket highlights
     let screenCol = 0
+    let drawnTo = 0
     for (const tok of tokens) {
       const fg = tokenColor(tok.kind, theme)
       const isItalic = tok.kind === "comment"
-      for (let ci = tok.start; ci < tok.end; ci++) {
-        const ch = line[ci]
-        const charDisplay = ch === "\t" ? " ".repeat(state.options.tabstop) : ch
-        const charW = ch === "\t" ? state.options.tabstop : widthOf(ch)
+      // A character can run past the end of its token, so the next token starts after it.
+      for (let ci = Math.max(tok.start, drawnTo); ci < tok.end; ci = drawnTo) {
+        drawnTo = charEnd(line, ci)
+        const charW = charWidth(line, ci, state.options.tabstop)
+        const isTab = line[ci] === "\t"
 
         if (screenCol + charW <= pane.scrollLeft) {
           screenCol += charW
           continue
         }
-        const relX = screenCol - pane.scrollLeft
+        // Scrolling can cut a wide character in half. What's left of it is drawn blank.
+        const cutOff = Math.max(0, pane.scrollLeft - screenCol)
+        const charDisplay = isTab || cutOff > 0 ? " ".repeat(charW - cutOff) : line.slice(ci, drawnTo)
+        const relX = screenCol + cutOff - pane.scrollLeft
         if (relX >= textWidth) {
           break
         }
@@ -631,11 +639,7 @@ function renderEditorPane(
     state.mode !== "search"
   ) {
     const cursorLine = buf.lines[pane.cursor.line] ?? ""
-    const prefix = cursorLine.slice(0, pane.cursor.col)
-    let visualCol = 0
-    for (let i = 0; i < prefix.length; i++) {
-      visualCol += prefix[i] === "\t" ? state.options.tabstop : widthOf(prefix[i])
-    }
+    const visualCol = displayColumn(cursorLine, pane.cursor.col, state.options.tabstop)
     const cx = textX + (visualCol - pane.scrollLeft)
     const cy = codeRect.y + (pane.cursor.line - pane.scrollTop)
     if (cx >= textX && cx < rightEdge && cy >= codeRect.y && cy < codeRect.y + codeRect.rows) {
@@ -706,7 +710,7 @@ function renderStatusline(frame: Frame, rect: Rect, state: EditorState, theme: T
 
   // File segment
   const relPath = state.showDashboard ? "Dashboard" : formatDisplayPath(state.cwd, buf.path)
-  const modFlag = buf.modified ? " [+]" : ""
+  const modFlag = (buf.modified ? " [+]" : "") + (buf.readonly && !state.showDashboard ? " [RO]" : "")
   const fileSeg = ` ${relPath}${modFlag} `
   x = write(frame.cells, x, rect.y, fileSeg, frame.styles.style(style(theme.fg, theme.statusSecBg)), rightEdge)
 
@@ -714,8 +718,9 @@ function renderStatusline(frame: Frame, rect: Rect, state: EditorState, theme: T
   const pendingSeq =
     (state.windowPrefix ? "C-w " : "") +
     (state.leaderActive ? "<Space>" : "") +
-    state.countBuf +
+    (state.opCount > 0 ? String(state.opCount) : "") +
     state.pendingOp +
+    state.countBuf +
     (state.pendingPrefix.startsWith("leader:") ? state.pendingPrefix.slice(7) : state.pendingPrefix)
 
   const searchBadge =

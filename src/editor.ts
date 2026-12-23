@@ -29,13 +29,26 @@ import {
 } from "./buffer.ts"
 import {
   buildExplorerEntries,
+  createFile,
   detectFiletype,
+  fileStamp,
   formatDisplayPath,
   grepProjectFiles,
   listProjectFiles,
   readFileLines,
+  resolveUserPath,
   writeFileLines,
 } from "./fs.ts"
+import {
+  charEnd,
+  charStart,
+  charWidth,
+  columnAtDisplay,
+  displayColumn,
+  dropLastChar,
+  skipChars,
+  skipCharsBack,
+} from "./text.ts"
 import { THEME_LIST, THEMES } from "./themes.ts"
 import type {
   BufferState,
@@ -48,7 +61,7 @@ import type {
 } from "./types.ts"
 
 const EX_COMMANDS = [
-  "w", "write", "q", "quit", "wq", "x", "qa", "qall",
+  "w", "write", "q", "quit", "wq", "x", "wa", "wall", "qa", "qall", "wqa", "xa",
   "e", "edit", "enew", "vsp", "vsplit", "sp", "split", "close",
   "bn", "bnext", "bp", "bprev", "bd", "bdelete", "ls", "buffers",
   "set", "noh", "nohlsearch", "colorscheme", "theme",
@@ -75,18 +88,20 @@ export function createEditorState(cwd: string, initialFiles: string[] = []): Edi
       relativenumber: true,
       cursorline: true,
       tabstop: 2,
-      wrap: false,
       theme: "tokyonight",
     },
     countBuf: "",
+    opCount: 0,
     pendingOp: "",
     pendingPrefix: "",
     leaderActive: false,
     windowPrefix: false,
     register: { text: "", linewise: false },
     lastFind: null,
-    lastEdit: null,
-    insertSessionBuffer: "",
+    lastChange: [],
+    commandKeys: null,
+    changing: false,
+    keepColumn: false,
     commandInput: "",
     commandCursor: 0,
     commandHistory: [],
@@ -166,6 +181,8 @@ export function createScratchBuffer(state: EditorState): BufferState {
     lines: [""],
     modified: false,
     readonly: false,
+    eol: "\n",
+    stamp: null,
     undoStack: [],
     redoStack: [],
     lastCursor: { line: 0, col: 0 },
@@ -198,7 +215,7 @@ export function setMessage(state: EditorState, text: string, kind: "info" | "war
 }
 
 export function openFileIntoBuffer(state: EditorState, filePath: string, switchActive = true): BufferState {
-  const full = resolve(state.cwd, filePath)
+  const full = resolveUserPath(state.cwd, filePath)
   const existing = state.buffers.find((b) => b.path === full)
   if (existing) {
     if (switchActive) {
@@ -216,7 +233,9 @@ export function openFileIntoBuffer(state: EditorState, filePath: string, switchA
     filetype: detectFiletype(full),
     lines: res.lines,
     modified: false,
-    readonly: false,
+    readonly: res.error !== null,
+    eol: res.eol,
+    stamp: res.stamp,
     undoStack: [],
     redoStack: [],
     lastCursor: { line: 0, col: 0 },
@@ -270,7 +289,6 @@ export function switchPaneBuffer(state: EditorState, pane: PaneState, bufferId: 
   const nextBuf = getBufferById(state, bufferId)
   if (nextBuf) {
     pane.cursor = clampCursor(nextBuf, nextBuf.lastCursor, false)
-    pane.desiredCol = pane.cursor.col
     pane.scrollTop = Math.max(0, pane.cursor.line - 5)
     pane.scrollLeft = 0
     pane.visualAnchor = null
@@ -299,10 +317,14 @@ export function ensureCursorVisible(state: EditorState, pane: PaneState, viewpor
   } else if (pane.cursor.line >= pane.scrollTop + rows) {
     pane.scrollTop = pane.cursor.line - rows + 1
   }
-  if (pane.cursor.col < pane.scrollLeft) {
-    pane.scrollLeft = pane.cursor.col
-  } else if (pane.cursor.col >= pane.scrollLeft + cols) {
-    pane.scrollLeft = pane.cursor.col - cols + 1
+  const line = getBufferById(state, pane.bufferId)?.lines[pane.cursor.line] ?? ""
+  const tabstop = state.options.tabstop
+  const left = displayColumn(line, pane.cursor.col, tabstop)
+  const width = pane.cursor.col < line.length ? charWidth(line, pane.cursor.col, tabstop) : 1
+  if (left < pane.scrollLeft) {
+    pane.scrollLeft = left
+  } else if (left + width > pane.scrollLeft + cols) {
+    pane.scrollLeft = left + width - cols
   }
 }
 
@@ -317,6 +339,7 @@ function getViewportSizeForPane(state: EditorState, paneId: number): { rows: num
 
 function clearPending(state: EditorState): void {
   state.countBuf = ""
+  state.opCount = 0
   state.pendingOp = ""
   state.pendingPrefix = ""
   state.leaderActive = false
@@ -324,9 +347,16 @@ function clearPending(state: EditorState): void {
 }
 
 function consumeCount(state: EditorState, fallback = 1): number {
-  const n = state.countBuf.length > 0 ? Number.parseInt(state.countBuf, 10) : fallback
+  if (!hasCount(state)) return fallback
+  const typed = state.countBuf.length > 0 ? Number.parseInt(state.countBuf, 10) : 1
+  const n = typed * Math.max(1, state.opCount)
   state.countBuf = ""
-  return Number.isFinite(n) && n > 0 ? Math.min(n, 9999) : fallback
+  state.opCount = 0
+  return Math.min(n, 9999)
+}
+
+function hasCount(state: EditorState): boolean {
+  return state.countBuf.length > 0 || state.opCount > 0
 }
 
 // ---------- Fuzzy Matching & Overlays ----------
@@ -545,7 +575,6 @@ function jumpToSearchMatch(state: EditorState, direction: 1 | -1, stayOnCurrent 
   state.search.currentIndex = foundIdx
   const target = matches[foundIdx]
   pane.cursor = { line: target.line, col: target.start }
-  pane.desiredCol = target.start
   const vp = getViewportSizeForPane(state, pane.id)
   ensureCursorVisible(state, pane, vp.rows, vp.cols)
 }
@@ -583,7 +612,8 @@ export function splitPane(state: EditorState, direction: "vertical" | "horizonta
 
 export function closeActivePane(state: EditorState, force = false): void {
   if (state.layout.paneIds.length <= 1) {
-    attemptQuit(state, force)
+    if (force) abandonActiveBuffer(state)
+    else attemptQuit(state, false)
     return
   }
   const activeId = state.activePaneId
@@ -633,27 +663,99 @@ export function deleteCurrentBuffer(state: EditorState, force = false): void {
   setMessage(state, `Closed ${buf.name}`, "info")
 }
 
-export function saveActiveBuffer(state: EditorState, pathOverride?: string): boolean {
-  const buf = getActiveBuffer(state)
-  const target = pathOverride && pathOverride.trim().length > 0
-    ? resolve(state.cwd, pathOverride.trim())
-    : buf.path
+/** Writes a buffer to its file, or to `pathInput` when there is one. True when it was written. */
+function saveBuffer(state: EditorState, buf: BufferState, pathInput: string, force: boolean): boolean {
+  const input = pathInput.trim()
+  const target = input.length > 0 ? resolveUserPath(state.cwd, input) : buf.path
   if (!target) {
     setMessage(state, "E32: No file name (use :w <filename>)", "error")
     return false
   }
-  const res = writeFileLines(target, buf.lines)
+  const shown = formatDisplayPath(state.cwd, target)
+  if (buf.readonly) {
+    setMessage(state, `Not written: "${buf.name}" is read-only because it couldn't be loaded exactly`, "error")
+    return false
+  }
+  const ownFile = target === buf.path
+  if (!ownFile && state.buffers.some((b) => b !== buf && b.path === target)) {
+    setMessage(state, `E139: "${shown}" is open in another buffer`, "error")
+    return false
+  }
+  if (!force) {
+    const onDisk = fileStamp(target)
+    if (!ownFile && onDisk !== null) {
+      setMessage(state, `E13: "${shown}" exists (add ! to override)`, "error")
+      return false
+    }
+    if (ownFile && onDisk !== null && onDisk !== buf.stamp) {
+      setMessage(state, `"${shown}" changed on disk since it was opened (:w! overwrites it, :e! reloads it)`, "error")
+      return false
+    }
+  }
+  const res = writeFileLines(target, buf.lines, buf.eol)
   if (res.error) {
     setMessage(state, `Write failed: ${res.error}`, "error")
     return false
   }
-  buf.path = target
-  buf.name = basename(target)
-  buf.filetype = detectFiletype(target)
-  buf.modified = false
+  // Writing to another file makes a copy, and the buffer stays with its own file.
+  if (ownFile || buf.path === null) {
+    buf.path = target
+    buf.name = basename(target)
+    buf.filetype = detectFiletype(target)
+    buf.stamp = res.stamp
+    buf.modified = false
+  }
   refreshExplorer(state)
-  setMessage(state, `"${formatDisplayPath(state.cwd, target)}" ${buf.lines.length}L, ${res.bytes}B written`, "success")
+  setMessage(state, `"${shown}" ${buf.lines.length}L, ${res.bytes}B written`, "success")
   return true
+}
+
+export function saveActiveBuffer(state: EditorState, pathInput = "", force = false): boolean {
+  return saveBuffer(state, getActiveBuffer(state), pathInput, force)
+}
+
+/** Writes every changed buffer, and stops at the first one that can't be written. */
+function saveAllBuffers(state: EditorState): boolean {
+  const changed = state.buffers.filter((b) => b.modified)
+  for (const buf of changed) {
+    if (!saveBuffer(state, buf, "", false)) return false
+  }
+  setMessage(state, `${changed.length} buffer${changed.length === 1 ? "" : "s"} written`, "success")
+  return true
+}
+
+function reloadActiveBuffer(state: EditorState, force: boolean): void {
+  const buf = getActiveBuffer(state)
+  if (!buf.path) return
+  if (buf.modified && !force) {
+    setMessage(state, "E37: No write since last change (add ! to override)", "error")
+    return
+  }
+  const res = readFileLines(buf.path)
+  if (res.error && !buf.readonly) {
+    setMessage(state, res.error, "error")
+    return
+  }
+  pushUndo(buf, getActivePane(state).cursor)
+  buf.lines = res.lines
+  buf.eol = res.eol
+  buf.stamp = res.stamp
+  buf.readonly = res.error !== null
+  buf.modified = false
+  setMessage(state, res.error ?? `Reloaded "${buf.name}"`, res.error ? "error" : "info")
+}
+
+/** `:q!` drops the current buffer's changes only. Other unsaved buffers keep the editor open. */
+function abandonActiveBuffer(state: EditorState): void {
+  const active = getActiveBuffer(state)
+  const dirty = state.buffers.find((b) => b !== active && b.modified)
+  if (!dirty) {
+    state.shouldQuit = true
+    return
+  }
+  deleteCurrentBuffer(state, true)
+  switchPaneBuffer(state, getActivePane(state), dirty.id)
+  setMessage(state, `E162: No write since last change for "${dirty.name}" (:qa! abandons every buffer)`, "error")
 }
 
 function attemptQuit(state: EditorState, force: boolean): void {
@@ -669,10 +771,118 @@ function attemptQuit(state: EditorState, force: boolean): void {
 
 // ---------- Main Key Dispatcher ----------
 
+/** What the terminal reports besides typing. None of it should break into a command being typed. */
+const NOT_TYPING = new Set(["shift", "ctrl", "alt", "focus", "blur", "reply"])
+
 export function handleEditorKey(state: EditorState, key: Key, frame?: Frame): boolean {
-  if (key.event === "release") {
+  if (key.event === "release" || NOT_TYPING.has(key.name)) {
     return false
   }
+
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const undoTop = buf.undoStack[buf.undoStack.length - 1]
+  if (isIdle(state)) {
+    state.commandKeys = []
+  }
+  if (key.name === "mouse" || state.focus !== "editor" || state.overlay.kind !== "none") {
+    state.commandKeys = null
+  }
+  state.commandKeys?.push(key)
+
+  const handled = playKey(state, key, frame)
+
+  const keys = state.commandKeys
+  if (keys && buf.undoStack[buf.undoStack.length - 1] !== undoTop) {
+    state.changing = isRepeatable(keys)
+  }
+  if (isIdle(state)) {
+    if (keys && state.changing) state.lastChange = keys
+    state.changing = false
+    state.commandKeys = null
+  }
+  return handled
+}
+
+function playKey(state: EditorState, key: Key, frame?: Frame): boolean {
+  const pane = getActivePane(state)
+  const from = { paneId: pane.id, bufferId: pane.bufferId, line: pane.cursor.line, col: pane.cursor.col }
+  state.keepColumn = false
+  const handled = dispatchKey(state, key, frame)
+  settleCursors(state, from)
+  if (!state.keepColumn) {
+    const active = getActivePane(state)
+    const line = getActiveBuffer(state).lines[active.cursor.line]
+    active.desiredCol = displayColumn(line, active.cursor.col, state.options.tabstop)
+  }
+  return handled
+}
+
+/** Whether the next key starts a new command. */
+function isIdle(state: EditorState): boolean {
+  return (
+    state.mode === "normal" &&
+    !hasCount(state) &&
+    state.pendingOp === "" &&
+    state.pendingPrefix === "" &&
+    !state.leaderActive &&
+    !state.windowPrefix
+  )
+}
+
+function countLength(keys: Key[]): number {
+  let length = 0
+  while (length < keys.length && /^[0-9]$/.test(keys[length].text)) length++
+  return length
+}
+
+/** Whether . repeats a command that changed the buffer. It skips undo, redo, Ex commands, and itself. */
+function isRepeatable(keys: Key[]): boolean {
+  const first = keys[countLength(keys)]
+  return first !== undefined && !first.ctrl && !["u", ".", ":", " "].includes(first.text)
+}
+
+/** Plays the keys of the last change again. A count given to . takes the place of the original one. */
+function repeatLastChange(state: EditorState, count: number | null, frame?: Frame): void {
+  const keys = state.lastChange
+  const skip = count === null ? 0 : countLength(keys)
+  if (count !== null) state.countBuf = String(count)
+  for (const key of keys.slice(skip)) {
+    playKey(state, key, frame)
+  }
+}
+
+/**
+ * Keeps every pane's cursor on a character that exists: an edit in one split can shorten what
+ * another one shows, and a motion can stop inside a character that takes several code units.
+ */
+function settleCursors(
+  state: EditorState,
+  from: { paneId: number; bufferId: number; line: number; col: number },
+): void {
+  for (const pane of state.panes) {
+    const buf = getBufferById(state, pane.bufferId)
+    if (!buf) continue
+    const inserting = pane.id === state.activePaneId && (state.mode === "insert" || state.mode === "replace")
+    const { line, col } = clampCursor(buf, pane.cursor, inserting)
+    const text = buf.lines[line]
+    let settled = charStart(text, col)
+    if (settled !== col) {
+      const movedRight =
+        pane.id === from.paneId && pane.bufferId === from.bufferId && line === from.line && col > from.col
+      const next = charEnd(text, settled)
+      if (movedRight && (inserting || next < text.length)) settled = next
+    }
+    if (line !== pane.cursor.line || settled !== pane.cursor.col) {
+      pane.cursor = { line, col: settled }
+    }
+    if (pane.visualAnchor) {
+      pane.visualAnchor = clampCursor(buf, pane.visualAnchor, false)
+    }
+  }
+}
+
+function dispatchKey(state: EditorState, key: Key, frame?: Frame): boolean {
 
   // Handle mouse events first
   if (key.name === "mouse" && key.mouse) {
@@ -743,12 +953,7 @@ function exitToNormal(state: EditorState): void {
   const pane = getActivePane(state)
   const buf = getActiveBuffer(state)
   if (state.mode === "insert") {
-    if (state.insertSessionBuffer.length > 0) {
-      state.lastEdit = { kind: "insert-text", count: 1, text: state.insertSessionBuffer }
-      state.insertSessionBuffer = ""
-    }
     pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: Math.max(0, pane.cursor.col - 1) }, false)
-    pane.desiredCol = pane.cursor.col
   }
   pane.visualAnchor = null
   state.mode = "normal"
@@ -848,7 +1053,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
         const next = redoBuffer(buf, pane.cursor)
         if (next) {
           pane.cursor = next
-          pane.desiredCol = next.col
           ensureCursorVisible(state, pane, vp.rows, vp.cols)
           setMessage(state, "Redo", "info")
         } else {
@@ -862,7 +1066,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
         pane.cursor.line = clamp(pane.cursor.line + step, 0, buf.lines.length - 1)
         pane.scrollTop = clamp(pane.scrollTop + step, 0, Math.max(0, buf.lines.length - 1))
         pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: firstNonBlank(buf.lines[pane.cursor.line]) }, false)
-        pane.desiredCol = pane.cursor.col
         ensureCursorVisible(state, pane, vp.rows, vp.cols)
         return true
       }
@@ -871,7 +1074,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
         pane.cursor.line = clamp(pane.cursor.line - step, 0, buf.lines.length - 1)
         pane.scrollTop = Math.max(0, pane.scrollTop - step)
         pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: firstNonBlank(buf.lines[pane.cursor.line]) }, false)
-        pane.desiredCol = pane.cursor.col
         ensureCursorVisible(state, pane, vp.rows, vp.cols)
         return true
       }
@@ -972,6 +1174,7 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
 
   // Start operator-pending
   if (ch === "d" || ch === "c" || ch === "y" || ch === ">" || ch === "<") {
+    state.opCount = hasCount(state) ? consumeCount(state) : 0
     state.pendingOp = ch
     return true
   }
@@ -994,6 +1197,13 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
     return applyMotionOrOperator(state, ch, frame)
   }
 
+  if (ch === ".") {
+    // Never record a repeat as part of a change, or the change would play itself forever.
+    state.commandKeys = null
+    repeatLastChange(state, hasCount(state) ? consumeCount(state) : null, frame)
+    return true
+  }
+
   // Mode transitions & editing commands
   const count = consumeCount(state, 1)
   const vp = getViewportSizeForPane(state, pane.id)
@@ -1004,20 +1214,17 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
       return true
     case "I":
       pane.cursor.col = firstNonBlank(buf.lines[pane.cursor.line] ?? "")
-      pane.desiredCol = pane.cursor.col
       enterInsertMode(state)
       return true
     case "a": {
       const line = buf.lines[pane.cursor.line] ?? ""
-      pane.cursor.col = Math.min(line.length, pane.cursor.col + (line.length > 0 ? 1 : 0))
-      pane.desiredCol = pane.cursor.col
+      pane.cursor.col = charEnd(line, pane.cursor.col)
       enterInsertMode(state)
       return true
     }
     case "A": {
       const line = buf.lines[pane.cursor.line] ?? ""
       pane.cursor.col = line.length
-      pane.desiredCol = pane.cursor.col
       enterInsertMode(state)
       return true
     }
@@ -1027,7 +1234,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
       buf.lines.splice(pane.cursor.line + 1, 0, indent)
       buf.modified = true
       pane.cursor = { line: pane.cursor.line + 1, col: indent.length }
-      pane.desiredCol = pane.cursor.col
       ensureCursorVisible(state, pane, vp.rows, vp.cols)
       enterInsertMode(state, false)
       return true
@@ -1038,7 +1244,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
       buf.lines.splice(pane.cursor.line, 0, indent)
       buf.modified = true
       pane.cursor = { line: pane.cursor.line, col: indent.length }
-      pane.desiredCol = pane.cursor.col
       ensureCursorVisible(state, pane, vp.rows, vp.cols)
       enterInsertMode(state, false)
       return true
@@ -1088,37 +1293,19 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
       return true
     }
     case "x": {
-      const line = buf.lines[pane.cursor.line] ?? ""
-      if (line.length === 0) return true
-      pushUndo(buf, pane.cursor)
-      const endCol = Math.min(line.length - 1, pane.cursor.col + count - 1)
-      const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: endCol } }, true)
-      state.register = { text: res.deleted, linewise: false }
-      pane.cursor = res.cursor
-      pane.desiredCol = pane.cursor.col
-      state.lastEdit = { kind: "delete-char", count }
+      deleteChars(state, count)
       return true
     }
     case "X": {
-      if (pane.cursor.col === 0) return true
-      pushUndo(buf, pane.cursor)
-      const startCol = Math.max(0, pane.cursor.col - count)
-      const res = deleteRange(buf, {
-        start: { line: pane.cursor.line, col: startCol },
-        end: { line: pane.cursor.line, col: pane.cursor.col - 1 },
-      }, true)
-      state.register = { text: res.deleted, linewise: false }
-      pane.cursor = res.cursor
-      pane.desiredCol = pane.cursor.col
-      state.lastEdit = { kind: "delete-char-back", count }
+      deleteCharsBack(state, count)
       return true
     }
     case "s": {
       const line = buf.lines[pane.cursor.line] ?? ""
       pushUndo(buf, pane.cursor)
       if (line.length > 0) {
-        const endCol = Math.min(line.length - 1, pane.cursor.col + count - 1)
-        const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: endCol } }, true)
+        const end = { line: pane.cursor.line, col: skipChars(line, pane.cursor.col, count) }
+        const res = deleteRange(buf, { start: pane.cursor, end }, false)
         state.register = { text: res.deleted, linewise: false }
       }
       enterInsertMode(state, false)
@@ -1127,9 +1314,9 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
     case "S": {
       pushUndo(buf, pane.cursor)
       const indent = leadingWhitespace(buf.lines[pane.cursor.line] ?? "")
-      const res = deleteLines(buf, pane.cursor.line, count)
-      state.register = { text: res.deleted, linewise: true }
-      buf.lines.splice(pane.cursor.line, 0, indent)
+      state.register = { text: yankLines(buf, pane.cursor.line, count), linewise: true }
+      buf.lines.splice(pane.cursor.line, count, indent)
+      buf.modified = true
       pane.cursor = { line: pane.cursor.line, col: indent.length }
       enterInsertMode(state, false)
       return true
@@ -1144,8 +1331,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
       }, true)
       state.register = { text: res.deleted, linewise: false }
       pane.cursor = res.cursor
-      pane.desiredCol = pane.cursor.col
-      state.lastEdit = { kind: "delete-to-eol", count: 1 }
       return true
     }
     case "C": {
@@ -1170,18 +1355,15 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
     case "p":
     case "P": {
       pushUndo(buf, pane.cursor)
-      for (let i = 0; i < count; i++) {
-        pane.cursor = putRegister(buf, pane.cursor, state.register, ch === "P")
-      }
-      pane.desiredCol = pane.cursor.col
+      pane.cursor = putRegister(buf, pane.cursor, state.register, ch === "P", count)
       ensureCursorVisible(state, pane, vp.rows, vp.cols)
-      state.lastEdit = { kind: ch === "p" ? "put-after" : "put-before", count }
       return true
     }
     case "J": {
       if (pane.cursor.line + 1 >= buf.lines.length) return true
       pushUndo(buf, pane.cursor)
-      const joins = Math.max(1, count)
+      // A count is how many lines end up as one, so 3J joins twice.
+      const joins = Math.max(1, count - 1)
       for (let i = 0; i < joins && pane.cursor.line + 1 < buf.lines.length; i++) {
         const cur = buf.lines[pane.cursor.line]
         const next = buf.lines[pane.cursor.line + 1].trimStart()
@@ -1191,8 +1373,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
         pane.cursor.col = joinCol
       }
       buf.modified = true
-      pane.desiredCol = pane.cursor.col
-      state.lastEdit = { kind: "join-lines", count: joins }
       return true
     }
     case "~": {
@@ -1201,16 +1381,15 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
       pushUndo(buf, pane.cursor)
       let out = line.slice(0, pane.cursor.col)
       let col = pane.cursor.col
-      for (let i = 0; i < count && col < line.length; i++, col++) {
-        const c = line[col]
+      for (let i = 0; i < count && col < line.length; i++) {
+        const c = line.slice(col, charEnd(line, col))
+        col += c.length
         out += c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()
       }
       out += line.slice(col)
       buf.lines[pane.cursor.line] = out
       buf.modified = true
       pane.cursor = clampCursor(buf, { line: pane.cursor.line, col }, false)
-      pane.desiredCol = pane.cursor.col
-      state.lastEdit = { kind: "toggle-case", count }
       return true
     }
     case "u": {
@@ -1222,7 +1401,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
         moved = true
       }
       if (moved) {
-        pane.desiredCol = pane.cursor.col
         ensureCursorVisible(state, pane, vp.rows, vp.cols)
         setMessage(state, "Undo", "info")
       } else {
@@ -1230,9 +1408,6 @@ function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
       }
       return true
     }
-    case ".":
-      repeatLastEdit(state, frame)
-      return true
   }
 
   return false
@@ -1258,28 +1433,17 @@ function handlePendingPrefix(state: EditorState, key: Key, frame?: Frame): boole
     const range = findTextObjectRange(buf, pane.cursor, prefix, ch)
     if (!range) {
       clearPending(state)
+      if (op === "c" && (ch === "w" || ch === "W") && buf.lines[pane.cursor.line] === "") enterInsertMode(state)
       return true
     }
     executeRangeOperator(state, op, range, true, frame)
-    if (op === "d") {
-      state.lastEdit = { kind: "delete-text-object", count: 1, textObj: prefix + ch }
-    }
     return true
   }
 
   // r<char> single-char replace
   if (prefix === "r") {
     const count = consumeCount(state, 1)
-    const line = buf.lines[pane.cursor.line] ?? ""
-    if (pane.cursor.col + count <= line.length) {
-      pushUndo(buf, pane.cursor)
-      buf.lines[pane.cursor.line] =
-        line.slice(0, pane.cursor.col) + ch.repeat(count) + line.slice(pane.cursor.col + count)
-      buf.modified = true
-      pane.cursor.col = pane.cursor.col + count - 1
-      pane.desiredCol = pane.cursor.col
-      state.lastEdit = { kind: "replace-char", count, char: ch }
-    }
+    replaceChars(state, count, ch)
     return true
   }
 
@@ -1298,10 +1462,9 @@ function handlePendingPrefix(state: EditorState, key: Key, frame?: Frame): boole
       const op = state.pendingOp
       state.pendingOp = ""
       const range = normalizeRange(pane.cursor, targetPos)
-      executeRangeOperator(state, op, range, true, frame)
+      executeRangeOperator(state, op, range, prefix === "f" || prefix === "t", frame)
     } else {
       pane.cursor = targetPos
-      pane.desiredCol = targetCol
       ensureCursorVisible(state, pane, vp.rows, vp.cols)
     }
     return true
@@ -1310,7 +1473,7 @@ function handlePendingPrefix(state: EditorState, key: Key, frame?: Frame): boole
   // g prefix
   if (prefix === "g") {
     if (ch === "g") {
-      const targetLine = state.countBuf.length > 0 ? clamp(consumeCount(state, 1) - 1, 0, buf.lines.length - 1) : 0
+      const targetLine = hasCount(state) ? clamp(consumeCount(state, 1) - 1, 0, buf.lines.length - 1) : 0
       const targetPos: Position = { line: targetLine, col: firstNonBlank(buf.lines[targetLine] ?? "") }
       if (state.pendingOp) {
         const op = state.pendingOp
@@ -1320,7 +1483,6 @@ function handlePendingPrefix(state: EditorState, key: Key, frame?: Frame): boole
         executeLineRangeOperator(state, op, startL, endL, frame)
       } else {
         pane.cursor = targetPos
-        pane.desiredCol = targetPos.col
         ensureCursorVisible(state, pane, vp.rows, vp.cols)
       }
       return true
@@ -1519,30 +1681,53 @@ function computeMotionTarget(state: EditorState, motion: string, count: number):
 
   switch (motion) {
     case "h":
-      pos.col = Math.max(0, pos.col - count)
+      pos.col = skipCharsBack(buf.lines[pos.line] ?? "", pos.col, count)
       break
     case "l": {
-      const maxC = Math.max(0, (buf.lines[pos.line]?.length ?? 1) - 1)
-      pos.col = Math.min(maxC, pos.col + count)
-      inclusive = true
+      // An operator reaches past the last character, where the cursor itself can't go.
+      const line = buf.lines[pos.line] ?? ""
+      const last = state.pendingOp ? line.length : charStart(line, line.length - 1)
+      pos.col = Math.min(Math.max(0, last), skipChars(line, pos.col, count))
       break
     }
     case "j":
+      if (pos.line === buf.lines.length - 1) return null
       pos.line = clamp(pos.line + count, 0, buf.lines.length - 1)
-      pos.col = clamp(pane.desiredCol, 0, Math.max(0, (buf.lines[pos.line]?.length ?? 1) - 1))
+      pos.col = columnAtDisplay(buf.lines[pos.line], pane.desiredCol, state.options.tabstop)
       linewise = true
       break
     case "k":
+      if (pos.line === 0) return null
       pos.line = clamp(pos.line - count, 0, buf.lines.length - 1)
-      pos.col = clamp(pane.desiredCol, 0, Math.max(0, (buf.lines[pos.line]?.length ?? 1) - 1))
+      pos.col = columnAtDisplay(buf.lines[pos.line], pane.desiredCol, state.options.tabstop)
       linewise = true
       break
     case "w":
-    case "W":
-      for (let i = 0; i < count; i++) pos = moveWordForward(buf, pos, motion === "W")
+    case "W": {
+      const big = motion === "W"
+      const under = (buf.lines[pos.line] ?? "")[pos.col] ?? ""
+      if (state.pendingOp === "c" && under.trim() !== "") {
+        // cw changes to the end of the word and leaves the blanks after it.
+        pos.col--
+        for (let i = 0; i < count; i++) pos = moveWordEnd(buf, pos, big)
+        inclusive = true
+        break
+      }
+      for (let i = 0; i < count; i++) pos = moveWordForward(buf, pos, big, state.pendingOp !== "")
+      const start = pane.cursor.line
+      if (state.pendingOp && pos.line > start && pos.col <= firstNonBlank(buf.lines[pos.line])) {
+        // An operator stops at the end of the last word, not at the first one on the next line.
+        if (pos.line - 1 > start || buf.lines[start] !== "") {
+          pos = { line: pos.line - 1, col: buf.lines[pos.line - 1].length }
+        } else {
+          pos.col = 0
+        }
+      }
       break
+    }
     case "b":
     case "B":
+      if (pos.line === 0 && pos.col === 0) return null
       for (let i = 0; i < count; i++) pos = moveWordBackward(buf, pos, motion === "B")
       break
     case "e":
@@ -1561,7 +1746,7 @@ function computeMotionTarget(state: EditorState, motion: string, count: number):
       inclusive = true
       break
     case "G": {
-      const targetLine = state.countBuf.length > 0 || count > 1
+      const targetLine = hasCount(state) || count > 1
         ? clamp(count - 1, 0, buf.lines.length - 1)
         : buf.lines.length - 1
       pos = { line: targetLine, col: firstNonBlank(buf.lines[targetLine] ?? "") }
@@ -1592,11 +1777,9 @@ function computeMotionTarget(state: EditorState, motion: string, count: number):
     }
     case "{":
       for (let i = 0; i < count; i++) pos = moveParagraph(buf, pos, -1)
-      linewise = true
       break
     case "}":
       for (let i = 0; i < count; i++) pos = moveParagraph(buf, pos, 1)
-      linewise = true
       break
     case ";":
     case ",": {
@@ -1605,10 +1788,10 @@ function computeMotionTarget(state: EditorState, motion: string, count: number):
       if (motion === ",") {
         kind = kind === "f" ? "F" : kind === "F" ? "f" : kind === "t" ? "T" : "t"
       }
-      const nextCol = findCharInLine(buf.lines[pos.line] ?? "", pos.col, state.lastFind.char, kind, count)
+      const nextCol = findCharInLine(buf.lines[pos.line] ?? "", pos.col, state.lastFind.char, kind, count, true)
       if (nextCol === null) return null
       pos.col = nextCol
-      inclusive = true
+      inclusive = kind === "f" || kind === "t"
       break
     }
     case "pageup":
@@ -1626,8 +1809,27 @@ function computeMotionTarget(state: EditorState, motion: string, count: number):
   return { pos, linewise, inclusive }
 }
 
+/**
+ * Whether an operator over several lines takes them whole, by Vim's rules (`:help
+ * exclusive-linewise` and `:help d-special`). Also ends a range that stops before the first
+ * column of a line at the end of the line above, so that line isn't joined.
+ */
+function coversWholeLines(buf: BufferState, range: Range, inclusive: boolean, op: string): boolean {
+  const { start, end } = range
+  if (start.line === end.line) return false
+  const blankBefore = buf.lines[start.line].slice(0, start.col).trim() === ""
+  if (!inclusive && end.col === 0) {
+    end.line--
+    end.col = buf.lines[end.line].length
+    return blankBefore
+  }
+  const endLine = buf.lines[end.line]
+  const after = endLine.slice(inclusive ? charEnd(endLine, end.col) : end.col)
+  return op === "d" && blankBefore && after.trim() === ""
+}
+
 function applyMotionOrOperator(state: EditorState, motion: string, frame?: Frame): boolean {
-  const hadCount = state.countBuf.length > 0
+  const hadCount = hasCount(state)
   const count = consumeCount(state, 1)
   const effectiveCount = motion === "G" && !hadCount ? 0 : count
   const target = computeMotionTarget(state, motion, effectiveCount === 0 ? 1 : effectiveCount)
@@ -1650,31 +1852,29 @@ function applyMotionOrOperator(state: EditorState, motion: string, frame?: Frame
       executeLineRangeOperator(state, op, s, e, frame)
     } else {
       const range = normalizeRange(pane.cursor, target.pos)
-      executeRangeOperator(state, op, range, target.inclusive, frame)
-      if (op === "d") {
-        state.lastEdit = { kind: "delete-motion", count, motion }
+      if (coversWholeLines(buf, range, target.inclusive, op)) {
+        executeLineRangeOperator(state, op, range.start.line, range.end.line, frame)
+      } else {
+        executeRangeOperator(state, op, range, target.inclusive, frame)
       }
     }
     return true
   }
 
   pane.cursor = clampCursor(buf, target.pos, false)
-  if (motion !== "j" && motion !== "k") {
-    pane.desiredCol = pane.cursor.col
-  }
+  state.keepColumn = motion === "j" || motion === "k"
   const vp = getViewportSizeForPane(state, pane.id)
   ensureCursorVisible(state, pane, vp.rows, vp.cols)
   return true
 }
 
 function executeLineOperator(state: EditorState, op: string, count: number, frame?: Frame): void {
-  const pane = getActivePane(state)
-  const startLine = pane.cursor.line
-  const endLine = Math.min(getActiveBuffer(state).lines.length - 1, startLine + count - 1)
+  const startLine = getActivePane(state).cursor.line
+  const lastLine = getActiveBuffer(state).lines.length - 1
+  // As in Neovim, 2dd on the last line does nothing rather than delete one line.
+  if (count > 1 && startLine === lastLine) return
+  const endLine = Math.min(lastLine, startLine + count - 1)
   executeLineRangeOperator(state, op, startLine, endLine, frame)
-  if (op === "d") state.lastEdit = { kind: "delete-lines", count }
-  else if (op === ">") state.lastEdit = { kind: "indent-lines", count }
-  else if (op === "<") state.lastEdit = { kind: "dedent-lines", count }
 }
 
 function executeLineRangeOperator(
@@ -1694,6 +1894,7 @@ function executeLineRangeOperator(
     state.register = { text: yanked, linewise: true }
     frame?.copy(yanked)
     setMessage(state, `${count} line${count > 1 ? "s" : ""} yanked`, "info")
+    pane.cursor = { line: startLine, col: pane.cursor.col }
     return
   }
   if (op === "d") {
@@ -1701,18 +1902,16 @@ function executeLineRangeOperator(
     const res = deleteLines(buf, startLine, count)
     state.register = { text: res.deleted, linewise: true }
     pane.cursor = res.cursor
-    pane.desiredCol = pane.cursor.col
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return
   }
   if (op === "c") {
     pushUndo(buf, pane.cursor)
     const indent = leadingWhitespace(buf.lines[startLine] ?? "")
-    const res = deleteLines(buf, startLine, count)
-    state.register = { text: res.deleted, linewise: true }
-    buf.lines.splice(startLine, 0, indent)
+    state.register = { text: yankLines(buf, startLine, count), linewise: true }
+    buf.lines.splice(startLine, count, indent)
+    buf.modified = true
     pane.cursor = { line: startLine, col: indent.length }
-    pane.desiredCol = pane.cursor.col
     enterInsertMode(state, false)
     return
   }
@@ -1720,7 +1919,6 @@ function executeLineRangeOperator(
     pushUndo(buf, pane.cursor)
     indentLines(buf, startLine, endLine, state.options.tabstop, op === "<")
     pane.cursor = { line: startLine, col: firstNonBlank(buf.lines[startLine] ?? "") }
-    pane.desiredCol = pane.cursor.col
   }
 }
 
@@ -1740,6 +1938,7 @@ function executeRangeOperator(
     state.register = { text: yanked, linewise: false }
     frame?.copy(yanked)
     setMessage(state, `Yanked ${yanked.length} chars`, "info")
+    pane.cursor = range.start
     return
   }
   if (op === "d" || op === "c") {
@@ -1748,11 +1947,9 @@ function executeRangeOperator(
     state.register = { text: res.deleted, linewise: false }
     if (op === "c") {
       pane.cursor = clampCursor(buf, range.start, true)
-      pane.desiredCol = pane.cursor.col
       enterInsertMode(state, false)
     } else {
       pane.cursor = res.cursor
-      pane.desiredCol = pane.cursor.col
       ensureCursorVisible(state, pane, vp.rows, vp.cols)
     }
     return
@@ -1763,93 +1960,43 @@ function executeRangeOperator(
   }
 }
 
-function repeatLastEdit(state: EditorState, frame?: Frame): void {
-  const edit = state.lastEdit
-  if (!edit) return
+/** Deletes `count` characters from the cursor on. */
+function deleteChars(state: EditorState, count: number): void {
   const pane = getActivePane(state)
   const buf = getActiveBuffer(state)
-  const vp = getViewportSizeForPane(state, pane.id)
+  const line = buf.lines[pane.cursor.line] ?? ""
+  if (line.length === 0) return
+  pushUndo(buf, pane.cursor)
+  const end = { line: pane.cursor.line, col: skipChars(line, pane.cursor.col, count) }
+  const res = deleteRange(buf, { start: pane.cursor, end }, false)
+  state.register = { text: res.deleted, linewise: false }
+  pane.cursor = res.cursor
+}
 
-  switch (edit.kind) {
-    case "delete-lines":
-      executeLineOperator(state, "d", edit.count, frame)
-      break
-    case "indent-lines":
-      executeLineOperator(state, ">", edit.count, frame)
-      break
-    case "dedent-lines":
-      executeLineOperator(state, "<", edit.count, frame)
-      break
-    case "delete-char": {
-      const line = buf.lines[pane.cursor.line] ?? ""
-      if (line.length === 0) return
-      pushUndo(buf, pane.cursor)
-      const endCol = Math.min(line.length - 1, pane.cursor.col + edit.count - 1)
-      const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: endCol } }, true)
-      state.register = { text: res.deleted, linewise: false }
-      pane.cursor = res.cursor
-      break
-    }
-    case "delete-char-back": {
-      if (pane.cursor.col === 0) return
-      pushUndo(buf, pane.cursor)
-      const startCol = Math.max(0, pane.cursor.col - edit.count)
-      const res = deleteRange(buf, {
-        start: { line: pane.cursor.line, col: startCol },
-        end: { line: pane.cursor.line, col: pane.cursor.col - 1 },
-      }, true)
-      pane.cursor = res.cursor
-      break
-    }
-    case "delete-to-eol": {
-      const line = buf.lines[pane.cursor.line] ?? ""
-      if (line.length === 0) return
-      pushUndo(buf, pane.cursor)
-      const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: line.length - 1 } }, true)
-      state.register = { text: res.deleted, linewise: false }
-      pane.cursor = res.cursor
-      break
-    }
-    case "replace-char": {
-      const line = buf.lines[pane.cursor.line] ?? ""
-      const ch = edit.char ?? ""
-      if (ch && pane.cursor.col + edit.count <= line.length) {
-        pushUndo(buf, pane.cursor)
-        buf.lines[pane.cursor.line] =
-          line.slice(0, pane.cursor.col) + ch.repeat(edit.count) + line.slice(pane.cursor.col + edit.count)
-        buf.modified = true
-      }
-      break
-    }
-    case "put-after":
-    case "put-before":
-      pushUndo(buf, pane.cursor)
-      pane.cursor = putRegister(buf, pane.cursor, state.register, edit.kind === "put-before")
-      ensureCursorVisible(state, pane, vp.rows, vp.cols)
-      break
-    case "insert-text": {
-      if (!edit.text) return
-      pushUndo(buf, pane.cursor)
-      insertRawText(buf, pane, edit.text)
-      pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: Math.max(0, pane.cursor.col - 1) }, false)
-      break
-    }
-    case "delete-text-object": {
-      if (!edit.textObj || edit.textObj.length < 2) return
-      const mod = edit.textObj[0] as "i" | "a"
-      const target = edit.textObj[1]
-      const range = findTextObjectRange(buf, pane.cursor, mod, target)
-      if (range) executeRangeOperator(state, "d", range, true, frame)
-      break
-    }
-    case "delete-motion": {
-      if (!edit.motion) return
-      state.pendingOp = "d"
-      state.countBuf = String(edit.count)
-      applyMotionOrOperator(state, edit.motion, frame)
-      break
-    }
-  }
+/** Deletes `count` characters before the cursor. */
+function deleteCharsBack(state: EditorState, count: number): void {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  if (pane.cursor.col === 0) return
+  pushUndo(buf, pane.cursor)
+  const line = buf.lines[pane.cursor.line] ?? ""
+  const start = { line: pane.cursor.line, col: skipCharsBack(line, pane.cursor.col, count) }
+  const res = deleteRange(buf, { start, end: pane.cursor }, false)
+  state.register = { text: res.deleted, linewise: false }
+  pane.cursor = res.cursor
+}
+
+/** Replaces `count` characters with `ch`, unless the line has fewer than that left. */
+function replaceChars(state: EditorState, count: number, ch: string): void {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const line = buf.lines[pane.cursor.line] ?? ""
+  const { line: row, col } = pane.cursor
+  if (col >= line.length || (count > 1 && skipChars(line, col, count - 1) >= line.length)) return
+  pushUndo(buf, pane.cursor)
+  buf.lines[row] = line.slice(0, col) + ch.repeat(count) + line.slice(skipChars(line, col, count))
+  buf.modified = true
+  pane.cursor = { line: row, col: col + ch.length * (count - 1) }
 }
 
 // ---------- Insert & Replace Modes ----------
@@ -1861,7 +2008,6 @@ function enterInsertMode(state: EditorState, saveUndo = true): void {
     pushUndo(buf, pane.cursor)
   }
   state.mode = "insert"
-  state.insertSessionBuffer = ""
   clearPending(state)
 }
 
@@ -1885,7 +2031,6 @@ function insertRawText(buf: BufferState, pane: PaneState, text: string): void {
     pane.cursor.line += parts.length - 1
     pane.cursor.col = parts[parts.length - 1].length
   }
-  pane.desiredCol = pane.cursor.col
   buf.modified = true
 }
 
@@ -1901,7 +2046,6 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
 
   if (key.name === "paste") {
     insertRawText(buf, pane, key.text)
-    state.insertSessionBuffer += key.text
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return true
   }
@@ -1921,9 +2065,7 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
     buf.lines.splice(pane.cursor.line + 1, 0, nextIndent + after.trimStart())
     pane.cursor.line++
     pane.cursor.col = nextIndent.length
-    pane.desiredCol = pane.cursor.col
     buf.modified = true
-    state.insertSessionBuffer += "\n" + nextIndent
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return true
   }
@@ -1931,7 +2073,6 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
   if (key.name === "tab") {
     const spaces = " ".repeat(state.options.tabstop)
     insertRawText(buf, pane, spaces)
-    state.insertSessionBuffer += spaces
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return true
   }
@@ -1939,8 +2080,9 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
   if (key.name === "backspace") {
     const line = buf.lines[pane.cursor.line] ?? ""
     if (pane.cursor.col > 0) {
-      buf.lines[pane.cursor.line] = line.slice(0, pane.cursor.col - 1) + line.slice(pane.cursor.col)
-      pane.cursor.col--
+      const start = charStart(line, pane.cursor.col - 1)
+      buf.lines[pane.cursor.line] = line.slice(0, start) + line.slice(pane.cursor.col)
+      pane.cursor.col = start
       buf.modified = true
     } else if (pane.cursor.line > 0) {
       const prevLine = buf.lines[pane.cursor.line - 1]
@@ -1951,7 +2093,6 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
       pane.cursor.col = joinCol
       buf.modified = true
     }
-    pane.desiredCol = pane.cursor.col
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return true
   }
@@ -1959,7 +2100,7 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
   if (key.name === "delete") {
     const line = buf.lines[pane.cursor.line] ?? ""
     if (pane.cursor.col < line.length) {
-      buf.lines[pane.cursor.line] = line.slice(0, pane.cursor.col) + line.slice(pane.cursor.col + 1)
+      buf.lines[pane.cursor.line] = line.slice(0, pane.cursor.col) + line.slice(charEnd(line, pane.cursor.col))
       buf.modified = true
     } else if (pane.cursor.line + 1 < buf.lines.length) {
       buf.lines[pane.cursor.line] = line + buf.lines[pane.cursor.line + 1]
@@ -1976,7 +2117,6 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
     while (col > 0 && line[col - 1] !== " ") col--
     buf.lines[pane.cursor.line] = line.slice(0, col) + line.slice(pane.cursor.col)
     pane.cursor.col = col
-    pane.desiredCol = col
     buf.modified = true
     return true
   }
@@ -1985,7 +2125,6 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
     const line = buf.lines[pane.cursor.line] ?? ""
     buf.lines[pane.cursor.line] = line.slice(pane.cursor.col)
     pane.cursor.col = 0
-    pane.desiredCol = 0
     buf.modified = true
     return true
   }
@@ -1993,41 +2132,38 @@ function handleInsertKey(state: EditorState, key: Key): boolean {
   // Arrow keys in insert mode
   if (key.name === "left") {
     if (pane.cursor.col > 0) pane.cursor.col--
-    pane.desiredCol = pane.cursor.col
     return true
   }
   if (key.name === "right") {
     const line = buf.lines[pane.cursor.line] ?? ""
     if (pane.cursor.col < line.length) pane.cursor.col++
-    pane.desiredCol = pane.cursor.col
     return true
   }
   if (key.name === "up") {
     if (pane.cursor.line > 0) pane.cursor.line--
-    pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: pane.desiredCol }, true)
+    pane.cursor.col = columnAtDisplay(buf.lines[pane.cursor.line], pane.desiredCol, state.options.tabstop)
+    state.keepColumn = true
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return true
   }
   if (key.name === "down") {
     if (pane.cursor.line + 1 < buf.lines.length) pane.cursor.line++
-    pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: pane.desiredCol }, true)
+    pane.cursor.col = columnAtDisplay(buf.lines[pane.cursor.line], pane.desiredCol, state.options.tabstop)
+    state.keepColumn = true
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return true
   }
   if (key.name === "home") {
     pane.cursor.col = 0
-    pane.desiredCol = 0
     return true
   }
   if (key.name === "end") {
     pane.cursor.col = (buf.lines[pane.cursor.line] ?? "").length
-    pane.desiredCol = pane.cursor.col
     return true
   }
 
   if (key.name === "char" && !key.ctrl && !key.alt && key.text.length > 0) {
     insertRawText(buf, pane, key.text)
-    state.insertSessionBuffer += key.text
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     return true
   }
@@ -2040,7 +2176,7 @@ function handleReplaceKey(state: EditorState, key: Key): boolean {
   const buf = getActiveBuffer(state)
   if (key.name === "escape") {
     state.mode = "normal"
-    pane.cursor = clampCursor(buf, pane.cursor, false)
+    pane.cursor = { line: pane.cursor.line, col: Math.max(0, pane.cursor.col - 1) }
     return true
   }
   if (key.name === "backspace") {
@@ -2050,10 +2186,9 @@ function handleReplaceKey(state: EditorState, key: Key): boolean {
   if (key.name === "char" && !key.ctrl && !key.alt && key.text.length > 0) {
     const line = buf.lines[pane.cursor.line] ?? ""
     const before = line.slice(0, pane.cursor.col)
-    const after = pane.cursor.col + 1 < line.length ? line.slice(pane.cursor.col + 1) : ""
+    const after = line.slice(charEnd(line, pane.cursor.col))
     buf.lines[pane.cursor.line] = before + key.text + after
     pane.cursor.col += key.text.length
-    pane.desiredCol = pane.cursor.col
     buf.modified = true
     return true
   }
@@ -2096,7 +2231,6 @@ function handleVisualKey(state: EditorState, key: Key, frame?: Frame): boolean {
       if (range) {
         pane.visualAnchor = range.start
         pane.cursor = range.end
-        pane.desiredCol = range.end.col
       }
     }
     return true
@@ -2115,6 +2249,7 @@ function handleVisualKey(state: EditorState, key: Key, frame?: Frame): boolean {
     const map: Record<string, string> = { left: "h", right: "l", up: "k", down: "j" }
     const target = computeMotionTarget(state, map[key.name], 1)
     if (target) {
+      state.keepColumn = key.name === "up" || key.name === "down"
       pane.cursor = clampCursor(buf, target.pos, false)
       ensureCursorVisible(state, pane, vp.rows, vp.cols)
     }
@@ -2158,7 +2293,6 @@ function handleVisualKey(state: EditorState, key: Key, frame?: Frame): boolean {
     const tmp = pane.visualAnchor
     pane.visualAnchor = { line: pane.cursor.line, col: pane.cursor.col }
     pane.cursor = tmp
-    pane.desiredCol = tmp.col
     return true
   }
   if (ch === ":") {
@@ -2168,7 +2302,7 @@ function handleVisualKey(state: EditorState, key: Key, frame?: Frame): boolean {
 
   // Visual motions
   if ("hjklwWbBeE0^$G%{}HML".includes(ch)) {
-    const hadCount = state.countBuf.length > 0
+    const hadCount = hasCount(state)
     const count = consumeCount(state, 1)
     const target = computeMotionTarget(state, ch, count)
     if (target) {
@@ -2176,7 +2310,7 @@ function handleVisualKey(state: EditorState, key: Key, frame?: Frame): boolean {
         target.pos = { line: buf.lines.length - 1, col: Math.max(0, (buf.lines[buf.lines.length - 1]?.length ?? 1) - 1) }
       }
       pane.cursor = clampCursor(buf, target.pos, false)
-      if (ch !== "j" && ch !== "k") pane.desiredCol = pane.cursor.col
+      state.keepColumn = ch === "j" || ch === "k"
       ensureCursorVisible(state, pane, vp.rows, vp.cols)
     }
     return true
@@ -2211,7 +2345,10 @@ function handleVisualKey(state: EditorState, key: Key, frame?: Frame): boolean {
       if (ch !== "c") state.mode = "normal"
       setMessage(state, `${count} line${count > 1 ? "s" : ""} ${ch === "c" ? "changed" : "deleted"}`, "info")
     } else {
-      executeRangeOperator(state, ch === "c" ? "c" : "d", range, true, frame)
+      // A selection that ends on an empty line takes in that line's break.
+      const takesBreak = ch !== "c" && buf.lines[range.end.line] === "" && range.end.line + 1 < buf.lines.length
+      if (takesBreak) range.end = { line: range.end.line + 1, col: 0 }
+      executeRangeOperator(state, ch === "c" ? "c" : "d", range, !takesBreak, frame)
       pane.visualAnchor = null
       if (ch !== "c") state.mode = "normal"
     }
@@ -2277,21 +2414,20 @@ function handleCommandKey(state: EditorState, key: Key): boolean {
   }
   if (key.name === "backspace") {
     if (state.commandCursor > 0) {
-      state.commandInput =
-        state.commandInput.slice(0, state.commandCursor - 1) +
-        state.commandInput.slice(state.commandCursor)
-      state.commandCursor--
+      const start = charStart(state.commandInput, state.commandCursor - 1)
+      state.commandInput = state.commandInput.slice(0, start) + state.commandInput.slice(state.commandCursor)
+      state.commandCursor = start
     } else if (state.commandInput.length === 0) {
       state.mode = "normal"
     }
     return true
   }
   if (key.name === "left") {
-    if (state.commandCursor > 0) state.commandCursor--
+    state.commandCursor = charStart(state.commandInput, state.commandCursor - 1)
     return true
   }
   if (key.name === "right") {
-    if (state.commandCursor < state.commandInput.length) state.commandCursor++
+    state.commandCursor = charEnd(state.commandInput, state.commandCursor)
     return true
   }
   if (key.name === "up") {
@@ -2361,7 +2497,6 @@ export function executeExCommand(state: EditorState, rawCmd: string): void {
   if (/^\d+$/.test(cmd)) {
     const lineNum = clamp(Number.parseInt(cmd, 10) - 1, 0, buf.lines.length - 1)
     pane.cursor = { line: lineNum, col: firstNonBlank(buf.lines[lineNum] ?? "") }
-    pane.desiredCol = pane.cursor.col
     ensureCursorVisible(state, pane, vp.rows, vp.cols)
     state.showDashboard = false
     return
@@ -2405,6 +2540,8 @@ export function executeExCommand(state: EditorState, rawCmd: string): void {
       buf.undoStack.pop()
       setMessage(state, `Pattern not found: ${pattern}`, "warn")
     } else {
+      pane.cursor = { line: res.lastLine, col: firstNonBlank(buf.lines[res.lastLine]) }
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
       setMessage(
         state,
         `${res.replacements} substitution${res.replacements > 1 ? "s" : ""} on ${res.linesChanged} line${res.linesChanged > 1 ? "s" : ""}`,
@@ -2422,6 +2559,20 @@ export function executeExCommand(state: EditorState, rawCmd: string): void {
     case "w":
     case "write":
       saveActiveBuffer(state, arg)
+      return
+    case "w!":
+    case "write!":
+      saveActiveBuffer(state, arg, true)
+      return
+    case "wa":
+    case "wall":
+      saveAllBuffers(state)
+      return
+    case "wqa":
+    case "wqall":
+    case "xa":
+    case "xall":
+      if (saveAllBuffers(state)) attemptQuit(state, false)
       return
     case "q":
     case "quit":
@@ -2442,25 +2593,21 @@ export function executeExCommand(state: EditorState, rawCmd: string): void {
     case "wq":
     case "x":
       if (saveActiveBuffer(state, arg)) {
-        closeActivePane(state, true)
+        closeActivePane(state, false)
       }
       return
     case "wq!":
-      saveActiveBuffer(state, arg)
-      closeActivePane(state, true)
+    case "x!":
+      if (saveActiveBuffer(state, arg, true)) {
+        closeActivePane(state, false)
+      }
       return
     case "e":
     case "edit":
+    case "e!":
+    case "edit!":
       if (!arg) {
-        if (buf.path) {
-          const res = readFileLines(buf.path)
-          if (!res.error) {
-            buf.lines = res.lines
-            buf.modified = false
-            pane.cursor = clampCursor(buf, pane.cursor, false)
-            setMessage(state, `Reloaded "${buf.name}"`, "info")
-          }
-        }
+        reloadActiveBuffer(state, name.endsWith("!"))
       } else {
         openFileIntoBuffer(state, arg, true)
       }
@@ -2555,10 +2702,6 @@ function handleSetOption(state: EditorState, arg: string): void {
     state.options.cursorline = true
   } else if (arg === "nocursorline" || arg === "nocul") {
     state.options.cursorline = false
-  } else if (arg === "wrap") {
-    state.options.wrap = true
-  } else if (arg === "nowrap") {
-    state.options.wrap = false
   } else if (arg.startsWith("tabstop=") || arg.startsWith("ts=")) {
     const val = Number.parseInt(arg.slice(arg.indexOf("=") + 1), 10)
     if (val >= 1 && val <= 8) {
@@ -2600,7 +2743,7 @@ function handleSearchKey(state: EditorState, key: Key): boolean {
   }
   if (key.name === "backspace") {
     if (state.searchInput.length > 0) {
-      state.searchInput = state.searchInput.slice(0, -1)
+      state.searchInput = dropLastChar(state.searchInput)
       state.search.pattern = state.searchInput
       state.search.active = state.searchInput.length > 0
       recomputeSearchMatches(state, buf)
@@ -2644,16 +2787,23 @@ function handleExplorerKey(state: EditorState, key: Key): boolean {
       state.explorerCreating = false
       state.explorerCreateInput = ""
       if (name.length > 0) {
-        const target = join(state.cwd, name)
-        writeFileLines(target, [""])
+        const target = resolveUserPath(state.cwd, name)
+        const res = createFile(target)
+        if (res.error) {
+          setMessage(state, `Can't create "${name}": ${res.error}`, "error")
+          return true
+        }
         refreshExplorer(state)
         openFileIntoBuffer(state, target, true)
+        if (!res.created) {
+          setMessage(state, `"${name}" already exists, so it was opened as it is`, "warn")
+        }
         state.focus = "editor"
       }
       return true
     }
     if (key.name === "backspace") {
-      state.explorerCreateInput = state.explorerCreateInput.slice(0, -1)
+      state.explorerCreateInput = dropLastChar(state.explorerCreateInput)
       return true
     }
     if (key.name === "char" && !key.ctrl && !key.alt) {
@@ -2818,7 +2968,6 @@ function handleOverlayKey(state: EditorState, key: Key): boolean {
         const pane = getActivePane(state)
         const buf = getActiveBuffer(state)
         pane.cursor = clampCursor(buf, { line: item.line, col: 0 }, false)
-        pane.desiredCol = 0
         const vp = getViewportSizeForPane(state, pane.id)
         pane.scrollTop = Math.max(0, item.line - Math.floor(vp.rows / 3))
       }
@@ -2828,7 +2977,7 @@ function handleOverlayKey(state: EditorState, key: Key): boolean {
 
   if (key.name === "backspace") {
     if (ov.query.length > 0) {
-      ov.query = ov.query.slice(0, -1)
+      ov.query = dropLastChar(ov.query)
       ov.selected = 0
       ov.scroll = 0
       updateOverlayItems(state)
@@ -2923,9 +3072,12 @@ function handleMouseEvent(state: EditorState, key: Key): boolean {
       const pane = getActivePane(state)
       const buf = getActiveBuffer(state)
       const clickedLine = clamp(pane.scrollTop + (m.y - rect.y), 0, buf.lines.length - 1)
-      const clickedCol = Math.max(0, m.x - rect.x - rect.gutterWidth + pane.scrollLeft)
+      const clickedCol = columnAtDisplay(
+        buf.lines[clickedLine] ?? "",
+        Math.max(0, m.x - rect.x - rect.gutterWidth + pane.scrollLeft),
+        state.options.tabstop,
+      )
       pane.cursor = clampCursor(buf, { line: clickedLine, col: clickedCol }, state.mode === "insert")
-      pane.desiredCol = pane.cursor.col
       return true
     }
   }

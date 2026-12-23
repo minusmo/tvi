@@ -2,58 +2,75 @@ import { runApp } from "tui"
 import { createNvimAppOptions } from "./app.ts"
 import { createEditorState } from "./editor.ts"
 import type { ThemeName } from "./types.ts"
+import { VERSION } from "./version.ts"
 
-function parseArgs(argv: string[]): {
+const USAGE = `tui-nvim - Neovim rebuilt with Vercel Labs tui
+
+Usage: tui-nvim [options] [files...]
+
+Options:
+  --theme <tokyonight|catppuccin|gruvbox>   Set initial colorscheme
+  -v, --version                             Show version
+  -h, --help                                Show this help
+  --                                        Treat everything after this as a file
+`
+
+interface Args {
   files: string[]
   theme: ThemeName | null
   showHelp: boolean
   showVersion: boolean
-} {
-  const files: string[] = []
-  let theme: ThemeName | null = null
-  let showHelp = false
-  let showVersion = false
+  error: string | null
+}
 
+function parseArgs(argv: string[]): Args {
+  const args: Args = { files: [], theme: null, showHelp: false, showVersion: false, error: null }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
+    if (arg === "--") {
+      args.files.push(...argv.slice(i + 1))
+      break
+    }
     if (arg === "-h" || arg === "--help") {
-      showHelp = true
+      args.showHelp = true
     } else if (arg === "-v" || arg === "--version") {
-      showVersion = true
-    } else if (arg === "--theme" && i + 1 < argv.length) {
-      const next = argv[++i]
-      if (next === "tokyonight" || next === "catppuccin" || next === "gruvbox") {
-        theme = next
+      args.showVersion = true
+    } else if (arg === "--theme") {
+      const name = argv[++i] ?? ""
+      if (name === "tokyonight" || name === "catppuccin" || name === "gruvbox") {
+        args.theme = name
+      } else {
+        args.error = `unknown theme "${name}" (tokyonight, catppuccin, or gruvbox)`
       }
-    } else if (!arg.startsWith("-")) {
-      files.push(arg)
+    } else if (arg.startsWith("-") && arg !== "-") {
+      args.error = `unknown option "${arg}"`
+    } else {
+      args.files.push(arg)
     }
   }
-  return { files, theme, showHelp, showVersion }
+  return args
 }
 
 const parsed = parseArgs(process.argv.slice(2))
 
 if (parsed.showVersion) {
-  process.stdout.write("tui-nvim 0.1.0 (Vercel tui + scriptc)\n")
+  process.stdout.write(`tui-nvim ${VERSION}\n`)
   process.exit(0)
 }
 
 if (parsed.showHelp) {
-  process.stdout.write(
-    [
-      "tui-nvim - Neovim rebuilt with Vercel Labs tui",
-      "",
-      "Usage: tui-nvim [options] [files...]",
-      "",
-      "Options:",
-      "  --theme <tokyonight|catppuccin|gruvbox>   Set initial colorscheme",
-      "  -v, --version                             Show version",
-      "  -h, --help                                Show this help",
-      "",
-    ].join("\n"),
-  )
+  process.stdout.write(USAGE)
   process.exit(0)
+}
+
+if (parsed.error) {
+  process.stderr.write(`tui-nvim: ${parsed.error}\nRun tui-nvim --help for usage.\n`)
+  process.exit(2)
+}
+
+if (!process.stdin.isTTY || !process.stdout.isTTY) {
+  process.stderr.write("tui-nvim: needs an interactive terminal\n")
+  process.exit(1)
 }
 
 const state = createEditorState(process.cwd(), parsed.files)

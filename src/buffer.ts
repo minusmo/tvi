@@ -1,3 +1,4 @@
+import { charEnd, charStart } from "./text.ts"
 import type { BufferState, Position, Range, RegisterEntry } from "./types.ts"
 
 const MAX_UNDO = 200
@@ -84,7 +85,8 @@ export function leadingWhitespace(line: string): string {
   return line.slice(0, i)
 }
 
-export function moveWordForward(buf: BufferState, pos: Position, bigWord: boolean): Position {
+/** At the end of the buffer, stops on the last character, or past it with `pastEnd`. */
+export function moveWordForward(buf: BufferState, pos: Position, bigWord: boolean, pastEnd = false): Position {
   let line = pos.line
   let col = pos.col
   const curLine = buf.lines[line] ?? ""
@@ -111,7 +113,7 @@ export function moveWordForward(buf: BufferState, pos: Position, bigWord: boolea
       return { line, col }
     }
     if (line + 1 >= buf.lines.length) {
-      return { line, col: Math.max(0, l.length - 1) }
+      return { line, col: pastEnd ? l.length : Math.max(0, l.length - 1) }
     }
     line++
     col = 0
@@ -176,52 +178,46 @@ export function moveWordBackward(buf: BufferState, pos: Position, bigWord: boole
   return { line: 0, col: 0 }
 }
 
+/** The next empty line in `direction` past the current paragraph, or that end of the buffer. */
 export function moveParagraph(buf: BufferState, pos: Position, direction: 1 | -1): Position {
   let line = pos.line
-  const maxLine = buf.lines.length - 1
-  if (direction === 1) {
-    line++
-    while (line <= maxLine && buf.lines[line].trim() === "") line++
-    while (line <= maxLine && buf.lines[line].trim() !== "") line++
-    return { line: Math.min(line, maxLine), col: 0 }
-  } else {
-    line--
-    while (line >= 0 && buf.lines[line].trim() === "") line--
-    while (line >= 0 && buf.lines[line].trim() !== "") line--
-    return { line: Math.max(line, 0), col: 0 }
+  let leftBlanks = buf.lines[line] !== ""
+  while (true) {
+    line += direction
+    if (line < 0) return { line: 0, col: 0 }
+    if (line >= buf.lines.length) {
+      const last = buf.lines.length - 1
+      return { line: last, col: buf.lines[last].length }
+    }
+    if (buf.lines[line] !== "") leftBlanks = true
+    else if (leftBlanks) return { line, col: 0 }
   }
 }
 
+/**
+ * Where f, F, t, or T stops for the `count`th `target`. Repeating t or T with ; or , passes
+ * over a target right beside the cursor, which would otherwise hold it in place.
+ */
 export function findCharInLine(
   lineText: string,
   col: number,
   target: string,
   kind: "f" | "F" | "t" | "T",
   count: number,
+  repeating = false,
 ): number | null {
-  let cur = col
-  for (let step = 0; step < count; step++) {
-    let found = -1
-    if (kind === "f" || kind === "t") {
-      const start = kind === "t" && step === 0 ? cur + 2 : cur + 1
-      found = lineText.indexOf(target, start)
-      if (found === -1 && kind === "t" && step === 0) {
-        found = lineText.indexOf(target, cur + 1)
-      }
-      if (found === -1) return null
-      cur = kind === "t" ? found - 1 : found
-    } else {
-      const start = kind === "T" && step === 0 ? cur - 2 : cur - 1
-      if (start < 0) return null
-      found = lineText.lastIndexOf(target, start)
-      if (found === -1 && kind === "T" && step === 0 && cur - 1 >= 0) {
-        found = lineText.lastIndexOf(target, cur - 1)
-      }
-      if (found === -1) return null
-      cur = kind === "T" ? found + 1 : found
-    }
+  const forward = kind === "f" || kind === "t"
+  const till = kind === "t" || kind === "T"
+  const step = forward ? 1 : -1
+  let at = col + (repeating && till ? step : 0)
+  for (let i = 0; i < count; i++) {
+    const start = at + step
+    if (start < 0) return null
+    at = forward ? lineText.indexOf(target, start) : lineText.lastIndexOf(target, start)
+    if (at === -1) return null
   }
-  return cur
+  if (!till) return at
+  return forward ? charStart(lineText, at - 1) : charEnd(lineText, at)
 }
 
 const OPEN_BRACKETS = "([{"
@@ -284,14 +280,14 @@ export function findMatchingBracket(buf: BufferState, pos: Position): Position |
   return null
 }
 
+/** The word at the cursor, or the next one on the line when the cursor isn't on a word. */
 export function getWordUnderCursor(buf: BufferState, pos: Position): string {
   const line = buf.lines[pos.line] ?? ""
-  if (line.length === 0 || pos.col >= line.length) return ""
-  const cls = charClass(line[pos.col], false)
-  if (cls !== 1) return ""
   let start = pos.col
+  while (start < line.length && charClass(line[start], false) !== 1) start++
+  if (start >= line.length) return ""
   while (start > 0 && charClass(line[start - 1], false) === 1) start--
-  let end = pos.col
+  let end = start
   while (end + 1 < line.length && charClass(line[end + 1], false) === 1) end++
   return line.slice(start, end + 1)
 }
@@ -312,7 +308,11 @@ export function findTextObjectRange(
     while (start > 0 && charClass(line[start - 1], big) === cls) start--
     let end = pos.col
     while (end + 1 < line.length && charClass(line[end + 1], big) === cls) end++
-    if (modifier === "a") {
+    if (modifier === "a" && cls === 0) {
+      // On blanks, "a word" is the blanks and the word after them.
+      const next = charClass(line[end + 1] ?? "", big)
+      while (next !== 0 && end + 1 < line.length && charClass(line[end + 1], big) === next) end++
+    } else if (modifier === "a") {
       if (end + 1 < line.length && charClass(line[end + 1], big) === 0) {
         while (end + 1 < line.length && charClass(line[end + 1], big) === 0) end++
       } else if (start > 0 && charClass(line[start - 1], big) === 0) {
@@ -357,6 +357,12 @@ export function findTextObjectRange(
         start: { line: pos.line, col: left + 1 },
         end: { line: pos.line, col: right - 1 },
       }
+    }
+    // "A quoted string" takes the blanks after it, or the ones before it when there are none.
+    const quoteEnd = right
+    while (charClass(line[right + 1] ?? "", false) === 0 && right + 1 < line.length) right++
+    if (right === quoteEnd) {
+      while (left > 0 && charClass(line[left - 1], false) === 0) left--
     }
     return {
       start: { line: pos.line, col: left },
@@ -439,21 +445,23 @@ export function normalizeRange(a: Position, b: Position): Range {
   return { start: { line: b.line, col: b.col }, end: { line: a.line, col: a.col } }
 }
 
+/** Where a range stops on its last line. An inclusive range takes in the whole character it ends on. */
+function rangeEndIndex(line: string, col: number, inclusiveEnd: boolean): number {
+  return inclusiveEnd ? charEnd(line, charStart(line, col)) : Math.min(line.length, col)
+}
+
 export function extractRangeText(buf: BufferState, range: Range, inclusiveEnd = true): string {
   const { start, end } = range
+  const endIdx = rangeEndIndex(buf.lines[end.line] ?? "", end.col, inclusiveEnd)
   if (start.line === end.line) {
-    const line = buf.lines[start.line] ?? ""
-    const endIdx = inclusiveEnd ? end.col + 1 : end.col
-    return line.slice(start.col, Math.min(line.length, endIdx))
+    return (buf.lines[start.line] ?? "").slice(start.col, endIdx)
   }
   const parts: string[] = []
   parts.push((buf.lines[start.line] ?? "").slice(start.col))
   for (let l = start.line + 1; l < end.line; l++) {
     parts.push(buf.lines[l] ?? "")
   }
-  const last = buf.lines[end.line] ?? ""
-  const endIdx = inclusiveEnd ? end.col + 1 : end.col
-  parts.push(last.slice(0, Math.min(last.length, endIdx)))
+  parts.push((buf.lines[end.line] ?? "").slice(0, endIdx))
   return parts.join("\n")
 }
 
@@ -466,9 +474,8 @@ export function deleteRange(
   const { start, end } = range
   const startLine = buf.lines[start.line] ?? ""
   const endLine = buf.lines[end.line] ?? ""
-  const endIdx = inclusiveEnd ? end.col + 1 : end.col
   const prefix = startLine.slice(0, start.col)
-  const suffix = endLine.slice(Math.min(endLine.length, endIdx))
+  const suffix = endLine.slice(rangeEndIndex(endLine, end.col, inclusiveEnd))
   buf.lines.splice(start.line, end.line - start.line + 1, prefix + suffix)
   if (buf.lines.length === 0) {
     buf.lines.push("")
@@ -510,12 +517,13 @@ export function putRegister(
   cursor: Position,
   reg: RegisterEntry,
   before: boolean,
+  count = 1,
 ): Position {
   if (reg.text.length === 0 && !reg.linewise) {
     return cursor
   }
   if (reg.linewise) {
-    const pastedLines = reg.text.split("\n")
+    const pastedLines = Array.from({ length: count }, () => reg.text).join("\n").split("\n")
     const insertAt = before ? cursor.line : cursor.line + 1
     buf.lines.splice(insertAt, 0, ...pastedLines)
     buf.modified = true
@@ -523,14 +531,14 @@ export function putRegister(
   }
 
   const line = buf.lines[cursor.line] ?? ""
-  const insertCol = before ? cursor.col : Math.min(line.length, cursor.col + (line.length > 0 ? 1 : 0))
+  const insertCol = before ? cursor.col : charEnd(line, cursor.col)
   const prefix = line.slice(0, insertCol)
   const suffix = line.slice(insertCol)
-  const parts = reg.text.split("\n")
+  const parts = reg.text.repeat(count).split("\n")
   if (parts.length === 1) {
     buf.lines[cursor.line] = prefix + parts[0] + suffix
     buf.modified = true
-    return clampCursor(buf, { line: cursor.line, col: insertCol + Math.max(0, parts[0].length - 1) }, false)
+    return { line: cursor.line, col: insertCol + charStart(parts[0], parts[0].length - 1) }
   }
   const newLines = [
     prefix + parts[0],
@@ -539,8 +547,7 @@ export function putRegister(
   ]
   buf.lines.splice(cursor.line, 1, ...newLines)
   buf.modified = true
-  const endLine = cursor.line + parts.length - 1
-  return clampCursor(buf, { line: endLine, col: Math.max(0, parts[parts.length - 1].length - 1) }, false)
+  return { line: cursor.line, col: insertCol }
 }
 
 export function indentLines(buf: BufferState, startLine: number, endLine: number, tabstop: number, dedent: boolean): void {
@@ -599,9 +606,10 @@ export function substituteInBuffer(
   replacement: string,
   globalFlag: boolean,
   ignoreCase: boolean,
-): { replacements: number; linesChanged: number } {
+): { replacements: number; linesChanged: number; lastLine: number } {
+  let lastLine = startLine
   if (!pattern) {
-    return { replacements: 0, linesChanged: 0 }
+    return { replacements: 0, linesChanged: 0, lastLine }
   }
   let replacements = 0
   let linesChanged = 0
@@ -629,10 +637,11 @@ export function substituteInBuffer(
       out += line.slice(from)
       buf.lines[l] = out
       linesChanged++
+      lastLine = l
     }
   }
   if (replacements > 0) {
     buf.modified = true
   }
-  return { replacements, linesChanged }
+  return { replacements, linesChanged, lastLine }
 }

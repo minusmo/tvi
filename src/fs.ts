@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
 import { basename, dirname, extname, join, relative, resolve } from "node:path"
 import type { ExplorerEntry, GrepMatch } from "./types.ts"
 
@@ -116,46 +117,104 @@ export function fileIcon(name: string, isDir: boolean, expanded = false): string
   }
 }
 
-export function readFileLines(filePath: string): { lines: string[]; exists: boolean; error: string | null } {
-  const full = resolve(filePath)
-  if (!existsSync(full)) {
-    return { lines: [""], exists: false, error: null }
-  }
+export type LineEnding = "\n" | "\r\n"
+
+export interface LoadedFile {
+  lines: string[]
+  eol: LineEnding
+  exists: boolean
+  /** The file's version on disk when it was read. See `fileStamp`. */
+  stamp: string | null
+  /** Set when `lines` isn't exactly what the file holds, so writing them back would damage it. */
+  error: string | null
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err)
+}
+
+/** Changes when a file does. Null when there is no file to read. */
+export function fileStamp(filePath: string): string | null {
   try {
-    const stat = statSync(full)
-    if (stat.isDirectory()) {
-      return { lines: [""], exists: true, error: `"${filePath}" is a directory` }
-    }
-    const raw = readFileSync(full, "utf8")
-    const normalized = raw.replace(/\r\n/g, "\n")
-    const lines = normalized.split("\n")
-    if (lines.length > 1 && lines[lines.length - 1] === "") {
-      lines.pop()
-    }
-    if (lines.length === 0) {
-      lines.push("")
-    }
-    return { lines, exists: true, error: null }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { lines: [""], exists: false, error: msg }
+    const stat = statSync(filePath)
+    return `${stat.mtimeMs}:${stat.size}`
+  } catch {
+    return null
   }
 }
 
-export function writeFileLines(filePath: string, lines: string[]): { bytes: number; error: string | null } {
+export function readFileLines(filePath: string): LoadedFile {
+  const full = resolve(filePath)
+  const failed = (error: string): LoadedFile => ({ lines: [""], eol: "\n", exists: true, stamp: null, error })
+  if (!existsSync(full)) {
+    return { lines: [""], eol: "\n", exists: false, stamp: null, error: null }
+  }
+  try {
+    if (statSync(full).isDirectory()) {
+      return failed(`"${filePath}" is a directory`)
+    }
+    const stamp = fileStamp(full)
+    const data = readFileSync(full)
+    const raw = data.toString("utf8")
+    const lines = raw.split("\n")
+    if (lines.length > 1 && lines[lines.length - 1] === "") {
+      lines.pop()
+    }
+    // Only a file that breaks every line with CRLF is a CRLF file. Otherwise each \r stays in its line.
+    const breaks = raw.endsWith("\n") ? lines.length : lines.length - 1
+    const crlf = breaks > 0 && lines.every((line, i) => line.endsWith("\r") === i < breaks)
+    return {
+      lines: crlf ? lines.map((line, i) => (i < breaks ? line.slice(0, -1) : line)) : lines,
+      eol: crlf ? "\r\n" : "\n",
+      exists: true,
+      stamp,
+      error: Buffer.from(raw, "utf8").equals(data) ? null : `"${basename(full)}" isn't UTF-8 text, so it's read-only`,
+    }
+  } catch (err) {
+    return failed(errorText(err))
+  }
+}
+
+export function writeFileLines(
+  filePath: string,
+  lines: string[],
+  eol: LineEnding = "\n",
+): { bytes: number; stamp: string | null; error: string | null } {
   const full = resolve(filePath)
   try {
     const dir = dirname(full)
     if (!existsSync(dir)) {
       mkdirSync(dir, { recursive: true })
     }
-    const content = lines.join("\n") + "\n"
+    const content = lines.join(eol) + eol
     writeFileSync(full, content, "utf8")
-    return { bytes: Buffer.byteLength(content, "utf8"), error: null }
+    return { bytes: Buffer.byteLength(content, "utf8"), stamp: fileStamp(full), error: null }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err)
-    return { bytes: 0, error: msg }
+    return { bytes: 0, stamp: null, error: errorText(err) }
   }
+}
+
+/** Makes an empty file. Leaves a file that's already there alone. */
+export function createFile(filePath: string): { created: boolean; error: string | null } {
+  const full = resolve(filePath)
+  if (existsSync(full)) {
+    return { created: false, error: null }
+  }
+  try {
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, "", { encoding: "utf8", flag: "wx" })
+    return { created: true, error: null }
+  } catch (err) {
+    return { created: false, error: errorText(err) }
+  }
+}
+
+/** A path as the user types it: relative to `cwd`, with a leading ~ for the home directory. */
+export function resolveUserPath(cwd: string, input: string): string {
+  if (input === "~" || input.startsWith("~/")) {
+    return join(homedir(), input.slice(1))
+  }
+  return resolve(cwd, input)
 }
 
 export function buildExplorerEntries(rootDir: string, expanded: Set<string>, maxDepth = 6): ExplorerEntry[] {

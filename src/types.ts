@@ -1,4 +1,5 @@
-import type { StyleInput } from "tui"
+import type { Key, StyleInput } from "tui"
+import type { LineEnding } from "./fs.ts"
 
 export type EditorMode =
   | "normal"
@@ -45,7 +46,11 @@ export interface BufferState {
   filetype: string
   lines: string[]
   modified: boolean
+  /** The lines aren't exactly what the file holds, so they're never written back. */
   readonly: boolean
+  eol: LineEnding
+  /** The file's version on disk when it was last read or written. */
+  stamp: string | null
   undoStack: UndoSnapshot[]
   redoStack: UndoSnapshot[]
   lastCursor: Position
@@ -55,6 +60,7 @@ export interface PaneState {
   id: number
   bufferId: number
   cursor: Position
+  /** The screen column that moving up and down aims for. */
   desiredCol: number
   scrollTop: number
   scrollLeft: number
@@ -101,36 +107,12 @@ export interface EditorOptions {
   relativenumber: boolean
   cursorline: boolean
   tabstop: number
-  wrap: boolean
   theme: ThemeName
 }
 
 export interface LastFindMotion {
   kind: "f" | "F" | "t" | "T"
   char: string
-}
-
-export interface RepeatableEdit {
-  kind:
-    | "delete-lines"
-    | "delete-char"
-    | "delete-char-back"
-    | "delete-to-eol"
-    | "join-lines"
-    | "toggle-case"
-    | "replace-char"
-    | "indent-lines"
-    | "dedent-lines"
-    | "put-after"
-    | "put-before"
-    | "insert-text"
-    | "delete-motion"
-    | "delete-text-object"
-  count: number
-  char?: string
-  text?: string
-  motion?: string
-  textObj?: string
 }
 
 export interface ThemePalette {
@@ -237,14 +219,22 @@ export interface EditorState {
   options: EditorOptions
   // Key sequence & Vim registers
   countBuf: string
+  /** The count typed before an operator, as the 2 in 2d3w. Zero when there was none. */
+  opCount: number
   pendingOp: string
   pendingPrefix: string
   leaderActive: boolean
   windowPrefix: boolean
   register: RegisterEntry
   lastFind: LastFindMotion | null
-  lastEdit: RepeatableEdit | null
-  insertSessionBuffer: string
+  /** The keys of the last change, which . plays again. */
+  lastChange: Key[]
+  /** The keys of the command being typed, or null when it isn't one that . repeats. */
+  commandKeys: Key[] | null
+  /** Whether that command has changed the buffer. */
+  changing: boolean
+  /** Set by a key that moves up or down, which aims for the same column as the last one. */
+  keepColumn: boolean
   // Command & search line
   commandInput: string
   commandCursor: number

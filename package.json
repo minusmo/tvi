@@ -1,12 +1,17 @@
 {
   "name": "tui-nvim",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
+  "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "start": "node src/main.ts",
     "test": "node --test tests/*.test.ts",
     "check": "tui check src/main.ts",
     "build": "tui build src/main.ts -o tui-nvim",
+    "package": "node scripts/package.mjs",
     "doctor": "tui doctor"
   },
   "dependencies": {
