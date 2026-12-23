@@ -1,0 +1,2934 @@
+import { basename, join, resolve } from "node:path"
+import type { Frame, Key } from "tui"
+import {
+  clamp,
+  clampCursor,
+  comparePos,
+  deleteLines,
+  deleteRange,
+  extractRangeText,
+  findAllMatches,
+  findCharInLine,
+  findMatchingBracket,
+  findTextObjectRange,
+  firstNonBlank,
+  getWordUnderCursor,
+  indentLines,
+  leadingWhitespace,
+  moveParagraph,
+  moveWordBackward,
+  moveWordEnd,
+  moveWordForward,
+  normalizeRange,
+  pushUndo,
+  putRegister,
+  redoBuffer,
+  substituteInBuffer,
+  undoBuffer,
+  yankLines,
+} from "./buffer.ts"
+import {
+  buildExplorerEntries,
+  detectFiletype,
+  formatDisplayPath,
+  grepProjectFiles,
+  listProjectFiles,
+  readFileLines,
+  writeFileLines,
+} from "./fs.ts"
+import { THEME_LIST, THEMES } from "./themes.ts"
+import type {
+  BufferState,
+  EditorState,
+  OverlayItem,
+  PaneState,
+  Position,
+  Range,
+  ThemeName,
+} from "./types.ts"
+
+const EX_COMMANDS = [
+  "w", "write", "q", "quit", "wq", "x", "qa", "qall",
+  "e", "edit", "enew", "vsp", "vsplit", "sp", "split", "close",
+  "bn", "bnext", "bp", "bprev", "bd", "bdelete", "ls", "buffers",
+  "set", "noh", "nohlsearch", "colorscheme", "theme",
+  "Explorer", "Neotree", "Telescope", "Files", "Grep", "help",
+]
+
+export function createEditorState(cwd: string, initialFiles: string[] = []): EditorState {
+  const rootDir = resolve(cwd)
+  const state: EditorState = {
+    cwd: rootDir,
+    mode: "normal",
+    focus: "editor",
+    showDashboard: initialFiles.length === 0,
+    shouldQuit: false,
+    exitCode: 0,
+    nextBufferId: 1,
+    nextPaneId: 1,
+    buffers: [],
+    panes: [],
+    activePaneId: 1,
+    layout: { kind: "single", paneIds: [], ratio: 0.5 },
+    options: {
+      number: true,
+      relativenumber: true,
+      cursorline: true,
+      tabstop: 2,
+      wrap: false,
+      theme: "tokyonight",
+    },
+    countBuf: "",
+    pendingOp: "",
+    pendingPrefix: "",
+    leaderActive: false,
+    windowPrefix: false,
+    register: { text: "", linewise: false },
+    lastFind: null,
+    lastEdit: null,
+    insertSessionBuffer: "",
+    commandInput: "",
+    commandCursor: 0,
+    commandHistory: [],
+    commandHistoryIndex: -1,
+    searchInput: "",
+    searchDirection: 1,
+    search: {
+      pattern: "",
+      direction: 1,
+      active: false,
+      matches: [],
+      currentIndex: -1,
+    },
+    explorerOpen: false,
+    explorerWidth: 28,
+    explorerSelected: 0,
+    explorerScroll: 0,
+    explorerExpanded: new Set<string>(),
+    explorerEntries: [],
+    explorerCreating: false,
+    explorerCreateInput: "",
+    overlay: {
+      kind: "none",
+      query: "",
+      selected: 0,
+      scroll: 0,
+      items: [],
+      previewPath: null,
+      previewLines: [],
+      previewFiletype: "text",
+      previewHighlightLine: -1,
+    },
+    projectFiles: [],
+    message: null,
+    paneRects: new Map(),
+    tabHitboxes: [],
+    explorerRect: null,
+  }
+
+  if (initialFiles.length > 0) {
+    for (const f of initialFiles) {
+      openFileIntoBuffer(state, f, false)
+    }
+  } else {
+    createScratchBuffer(state)
+  }
+
+  const firstBuf = state.buffers[0]
+  const pane = createPane(state, firstBuf.id)
+  state.activePaneId = pane.id
+  state.layout = { kind: "single", paneIds: [pane.id], ratio: 0.5 }
+  refreshExplorer(state)
+  return state
+}
+
+function createPane(state: EditorState, bufferId: number): PaneState {
+  const buf = getBufferById(state, bufferId)
+  const pane: PaneState = {
+    id: state.nextPaneId++,
+    bufferId,
+    cursor: buf ? { line: buf.lastCursor.line, col: buf.lastCursor.col } : { line: 0, col: 0 },
+    desiredCol: buf ? buf.lastCursor.col : 0,
+    scrollTop: 0,
+    scrollLeft: 0,
+    visualAnchor: null,
+  }
+  state.panes.push(pane)
+  return pane
+}
+
+export function createScratchBuffer(state: EditorState): BufferState {
+  const buf: BufferState = {
+    id: state.nextBufferId++,
+    path: null,
+    name: "[No Name]",
+    filetype: "text",
+    lines: [""],
+    modified: false,
+    readonly: false,
+    undoStack: [],
+    redoStack: [],
+    lastCursor: { line: 0, col: 0 },
+  }
+  state.buffers.push(buf)
+  return buf
+}
+
+export function getActivePane(state: EditorState): PaneState {
+  for (const p of state.panes) {
+    if (p.id === state.activePaneId) return p
+  }
+  return state.panes[0]
+}
+
+export function getBufferById(state: EditorState, id: number): BufferState | null {
+  for (const b of state.buffers) {
+    if (b.id === id) return b
+  }
+  return null
+}
+
+export function getActiveBuffer(state: EditorState): BufferState {
+  const pane = getActivePane(state)
+  return getBufferById(state, pane.bufferId) ?? state.buffers[0]
+}
+
+export function setMessage(state: EditorState, text: string, kind: "info" | "warn" | "error" | "success" = "info"): void {
+  state.message = { text, kind }
+}
+
+export function openFileIntoBuffer(state: EditorState, filePath: string, switchActive = true): BufferState {
+  const full = resolve(state.cwd, filePath)
+  const existing = state.buffers.find((b) => b.path === full)
+  if (existing) {
+    if (switchActive) {
+      switchPaneBuffer(state, getActivePane(state), existing.id)
+      state.showDashboard = false
+    }
+    return existing
+  }
+
+  const res = readFileLines(full)
+  const buf: BufferState = {
+    id: state.nextBufferId++,
+    path: full,
+    name: basename(full),
+    filetype: detectFiletype(full),
+    lines: res.lines,
+    modified: false,
+    readonly: false,
+    undoStack: [],
+    redoStack: [],
+    lastCursor: { line: 0, col: 0 },
+  }
+
+  // Replace untouched initial empty scratch buffer if it's the only one
+  if (
+    state.buffers.length === 1 &&
+    state.buffers[0].path === null &&
+    !state.buffers[0].modified &&
+    state.buffers[0].lines.length === 1 &&
+    state.buffers[0].lines[0] === ""
+  ) {
+    const oldId = state.buffers[0].id
+    state.buffers[0] = buf
+    for (const p of state.panes) {
+      if (p.bufferId === oldId) {
+        p.bufferId = buf.id
+        p.cursor = { line: 0, col: 0 }
+        p.desiredCol = 0
+        p.scrollTop = 0
+        p.scrollLeft = 0
+      }
+    }
+  } else {
+    state.buffers.push(buf)
+    if (switchActive && state.panes.length > 0) {
+      switchPaneBuffer(state, getActivePane(state), buf.id)
+    }
+  }
+
+  if (switchActive) {
+    state.showDashboard = false
+  }
+  if (res.error) {
+    setMessage(state, res.error, "error")
+  } else if (!res.exists) {
+    setMessage(state, `"${formatDisplayPath(state.cwd, full)}" [New]`, "info")
+  } else {
+    setMessage(state, `"${formatDisplayPath(state.cwd, full)}" ${buf.lines.length}L`, "info")
+  }
+  return buf
+}
+
+export function switchPaneBuffer(state: EditorState, pane: PaneState, bufferId: number): void {
+  const oldBuf = getBufferById(state, pane.bufferId)
+  if (oldBuf) {
+    oldBuf.lastCursor = { line: pane.cursor.line, col: pane.cursor.col }
+  }
+  pane.bufferId = bufferId
+  const nextBuf = getBufferById(state, bufferId)
+  if (nextBuf) {
+    pane.cursor = clampCursor(nextBuf, nextBuf.lastCursor, false)
+    pane.desiredCol = pane.cursor.col
+    pane.scrollTop = Math.max(0, pane.cursor.line - 5)
+    pane.scrollLeft = 0
+    pane.visualAnchor = null
+    if (state.search.active && state.search.pattern) {
+      recomputeSearchMatches(state, nextBuf)
+    }
+  }
+}
+
+export function refreshExplorer(state: EditorState): void {
+  state.explorerEntries = buildExplorerEntries(state.cwd, state.explorerExpanded)
+  if (state.explorerSelected >= state.explorerEntries.length) {
+    state.explorerSelected = Math.max(0, state.explorerEntries.length - 1)
+  }
+}
+
+export function refreshProjectFiles(state: EditorState): void {
+  state.projectFiles = listProjectFiles(state.cwd)
+}
+
+export function ensureCursorVisible(state: EditorState, pane: PaneState, viewportRows: number, viewportCols: number): void {
+  const rows = Math.max(1, viewportRows)
+  const cols = Math.max(1, viewportCols)
+  if (pane.cursor.line < pane.scrollTop) {
+    pane.scrollTop = pane.cursor.line
+  } else if (pane.cursor.line >= pane.scrollTop + rows) {
+    pane.scrollTop = pane.cursor.line - rows + 1
+  }
+  if (pane.cursor.col < pane.scrollLeft) {
+    pane.scrollLeft = pane.cursor.col
+  } else if (pane.cursor.col >= pane.scrollLeft + cols) {
+    pane.scrollLeft = pane.cursor.col - cols + 1
+  }
+}
+
+function getViewportSizeForPane(state: EditorState, paneId: number): { rows: number; cols: number } {
+  const rect = state.paneRects.get(paneId)
+  if (!rect) return { rows: 20, cols: 70 }
+  return {
+    rows: Math.max(1, rect.rows),
+    cols: Math.max(1, rect.columns - rect.gutterWidth),
+  }
+}
+
+function clearPending(state: EditorState): void {
+  state.countBuf = ""
+  state.pendingOp = ""
+  state.pendingPrefix = ""
+  state.leaderActive = false
+  state.windowPrefix = false
+}
+
+function consumeCount(state: EditorState, fallback = 1): number {
+  const n = state.countBuf.length > 0 ? Number.parseInt(state.countBuf, 10) : fallback
+  state.countBuf = ""
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 9999) : fallback
+}
+
+// ---------- Fuzzy Matching & Overlays ----------
+
+function fuzzyScore(text: string, query: string): number {
+  if (query.length === 0) return 1
+  const hay = text.toLowerCase()
+  const needle = query.toLowerCase()
+  const exactIdx = hay.indexOf(needle)
+  if (exactIdx !== -1) {
+    return 1000 - exactIdx * 2 - text.length * 0.1
+  }
+  let qi = 0
+  let score = 0
+  let consecutive = 0
+  for (let i = 0; i < hay.length && qi < needle.length; i++) {
+    if (hay[i] === needle[qi]) {
+      qi++
+      consecutive++
+      score += 10 + consecutive * 5
+      if (i === 0 || hay[i - 1] === "/" || hay[i - 1] === "_" || hay[i - 1] === "-") {
+        score += 15
+      }
+    } else {
+      consecutive = 0
+    }
+  }
+  if (qi < needle.length) return -1
+  return score - text.length * 0.1
+}
+
+export function openOverlay(state: EditorState, kind: EditorState["overlay"]["kind"]): void {
+  clearPending(state)
+  state.overlay.kind = kind
+  state.overlay.query = ""
+  state.overlay.selected = 0
+  state.overlay.scroll = 0
+  state.overlay.items = []
+  state.overlay.previewPath = null
+  state.overlay.previewLines = []
+  state.overlay.previewFiletype = "text"
+  state.overlay.previewHighlightLine = -1
+
+  if (kind === "files" || kind === "grep") {
+    refreshProjectFiles(state)
+  }
+  updateOverlayItems(state)
+}
+
+export function closeOverlay(state: EditorState): void {
+  state.overlay.kind = "none"
+  state.overlay.query = ""
+  state.overlay.items = []
+}
+
+function updateOverlayItems(state: EditorState): void {
+  const ov = state.overlay
+  if (ov.kind === "files") {
+    const scored: { file: string; score: number }[] = []
+    for (const file of state.projectFiles) {
+      const s = fuzzyScore(file, ov.query)
+      if (s >= 0) scored.push({ file, score: s })
+    }
+    scored.sort((a, b) => b.score - a.score)
+    const items: OverlayItem[] = []
+    const limit = Math.min(150, scored.length)
+    for (let i = 0; i < limit; i++) {
+      const s = scored[i]
+      items.push({
+        id: s.file,
+        label: s.file,
+        path: join(state.cwd, s.file),
+      })
+    }
+    ov.items = items
+  } else if (ov.kind === "grep") {
+    if (ov.query.trim().length === 0) {
+      ov.items = []
+    } else {
+      const matches = grepProjectFiles(state.cwd, state.projectFiles, ov.query, 120)
+      const items: OverlayItem[] = []
+      for (let idx = 0; idx < matches.length; idx++) {
+        const m = matches[idx]
+        items.push({
+          id: `${m.relPath}:${m.line}:${idx}`,
+          label: `${m.relPath}:${m.line + 1}`,
+          detail: m.text,
+          path: m.path,
+          line: m.line,
+        })
+      }
+      ov.items = items
+    }
+  } else if (ov.kind === "buffers") {
+    const items: OverlayItem[] = []
+    for (const b of state.buffers) {
+      const label = formatDisplayPath(state.cwd, b.path)
+      if (fuzzyScore(label, ov.query) >= 0) {
+        items.push({
+          id: String(b.id),
+          label: `${b.modified ? "● " : "  "}${label}`,
+          detail: `${b.filetype} · ${b.lines.length}L`,
+          bufferId: b.id,
+          path: b.path ?? undefined,
+        })
+      }
+    }
+    ov.items = items
+  } else if (ov.kind === "theme") {
+    const items: OverlayItem[] = []
+    for (const t of THEME_LIST) {
+      if (fuzzyScore(THEMES[t].label, ov.query) >= 0) {
+        items.push({
+          id: t,
+          label: THEMES[t].label,
+          detail: t === state.options.theme ? "active" : t,
+          themeName: t,
+        })
+      }
+    }
+    ov.items = items
+  } else if (ov.kind === "help") {
+    ov.items = []
+  }
+
+  if (ov.selected >= ov.items.length) {
+    ov.selected = Math.max(0, ov.items.length - 1)
+  }
+  updateOverlayPreview(state)
+}
+
+function updateOverlayPreview(state: EditorState): void {
+  const ov = state.overlay
+  const item = ov.items[ov.selected]
+  if (!item) {
+    ov.previewPath = null
+    ov.previewLines = []
+    ov.previewHighlightLine = -1
+    return
+  }
+  if (ov.kind === "theme" && item.themeName) {
+    state.options.theme = item.themeName
+    return
+  }
+  if (item.bufferId !== undefined) {
+    const buf = getBufferById(state, item.bufferId)
+    if (buf) {
+      ov.previewPath = buf.path
+      ov.previewLines = buf.lines.slice(0, 80)
+      ov.previewFiletype = buf.filetype
+      ov.previewHighlightLine = buf.lastCursor.line
+      return
+    }
+  }
+  if (item.path) {
+    if (ov.previewPath !== item.path) {
+      const res = readFileLines(item.path)
+      ov.previewPath = item.path
+      ov.previewLines = res.lines.slice(0, 120)
+      ov.previewFiletype = detectFiletype(item.path)
+    }
+    ov.previewHighlightLine = item.line ?? -1
+  }
+}
+
+// ---------- Search ----------
+
+export function recomputeSearchMatches(state: EditorState, buf: BufferState): void {
+  if (!state.search.pattern) {
+    state.search.matches = []
+    state.search.currentIndex = -1
+    return
+  }
+  state.search.matches = findAllMatches(buf, state.search.pattern)
+  if (state.search.matches.length === 0) {
+    state.search.currentIndex = -1
+  }
+}
+
+function jumpToSearchMatch(state: EditorState, direction: 1 | -1, stayOnCurrent = false): void {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  recomputeSearchMatches(state, buf)
+  const matches = state.search.matches
+  if (matches.length === 0) {
+    setMessage(state, `Pattern not found: ${state.search.pattern}`, "warn")
+    return
+  }
+  const cur = pane.cursor
+  let foundIdx = -1
+  if (direction === 1) {
+    for (let i = 0; i < matches.length; i++) {
+      const m = matches[i]
+      if (m.line > cur.line || (m.line === cur.line && (stayOnCurrent ? m.start >= cur.col : m.start > cur.col))) {
+        foundIdx = i
+        break
+      }
+    }
+    if (foundIdx === -1) {
+      foundIdx = 0
+      setMessage(state, "Search hit BOTTOM, continuing at TOP", "info")
+    }
+  } else {
+    for (let i = matches.length - 1; i >= 0; i--) {
+      const m = matches[i]
+      if (m.line < cur.line || (m.line === cur.line && (stayOnCurrent ? m.start <= cur.col : m.start < cur.col))) {
+        foundIdx = i
+        break
+      }
+    }
+    if (foundIdx === -1) {
+      foundIdx = matches.length - 1
+      setMessage(state, "Search hit TOP, continuing at BOTTOM", "info")
+    }
+  }
+  state.search.currentIndex = foundIdx
+  const target = matches[foundIdx]
+  pane.cursor = { line: target.line, col: target.start }
+  pane.desiredCol = target.start
+  const vp = getViewportSizeForPane(state, pane.id)
+  ensureCursorVisible(state, pane, vp.rows, vp.cols)
+}
+
+// ---------- Splits & Buffers ----------
+
+export function splitPane(state: EditorState, direction: "vertical" | "horizontal", filePath?: string): void {
+  const active = getActivePane(state)
+  let bufId = active.bufferId
+  if (filePath && filePath.trim().length > 0) {
+    const buf = openFileIntoBuffer(state, filePath.trim(), false)
+    bufId = buf.id
+  }
+  const newPane = createPane(state, bufId)
+  newPane.cursor = { line: active.cursor.line, col: active.cursor.col }
+  newPane.desiredCol = active.desiredCol
+  newPane.scrollTop = active.scrollTop
+  state.showDashboard = false
+
+  if (state.layout.kind === "single") {
+    state.layout = { kind: direction, paneIds: [active.id, newPane.id], ratio: 0.5 }
+  } else {
+    state.layout.kind = direction
+    if (state.layout.paneIds.length < 3) {
+      state.layout.paneIds.push(newPane.id)
+    } else {
+      // Replace the last pane to keep layout clean
+      const removedId = state.layout.paneIds.pop()!
+      state.panes = state.panes.filter((p) => p.id !== removedId)
+      state.layout.paneIds.push(newPane.id)
+    }
+  }
+  state.activePaneId = newPane.id
+}
+
+export function closeActivePane(state: EditorState, force = false): void {
+  if (state.layout.paneIds.length <= 1) {
+    attemptQuit(state, force)
+    return
+  }
+  const activeId = state.activePaneId
+  state.layout.paneIds = state.layout.paneIds.filter((id) => id !== activeId)
+  state.panes = state.panes.filter((p) => p.id !== activeId)
+  if (state.layout.paneIds.length === 1) {
+    state.layout.kind = "single"
+  }
+  state.activePaneId = state.layout.paneIds[0]
+}
+
+export function cycleBuffer(state: EditorState, delta: 1 | -1): void {
+  if (state.buffers.length <= 1) return
+  const pane = getActivePane(state)
+  const idx = state.buffers.findIndex((b) => b.id === pane.bufferId)
+  const nextIdx = (idx + delta + state.buffers.length) % state.buffers.length
+  switchPaneBuffer(state, pane, state.buffers[nextIdx].id)
+  state.showDashboard = false
+}
+
+export function deleteCurrentBuffer(state: EditorState, force = false): void {
+  const buf = getActiveBuffer(state)
+  if (buf.modified && !force) {
+    setMessage(state, "No write since last change (add ! to override)", "error")
+    return
+  }
+  if (state.buffers.length === 1) {
+    const scratch = createScratchBuffer(state)
+    state.buffers = [scratch]
+    for (const p of state.panes) {
+      p.bufferId = scratch.id
+      p.cursor = { line: 0, col: 0 }
+      p.desiredCol = 0
+      p.scrollTop = 0
+    }
+    setMessage(state, "Buffer deleted", "info")
+    return
+  }
+  const idx = state.buffers.findIndex((b) => b.id === buf.id)
+  state.buffers.splice(idx, 1)
+  const fallback = state.buffers[Math.max(0, idx - 1)]
+  for (const p of state.panes) {
+    if (p.bufferId === buf.id) {
+      switchPaneBuffer(state, p, fallback.id)
+    }
+  }
+  setMessage(state, `Closed ${buf.name}`, "info")
+}
+
+export function saveActiveBuffer(state: EditorState, pathOverride?: string): boolean {
+  const buf = getActiveBuffer(state)
+  const target = pathOverride && pathOverride.trim().length > 0
+    ? resolve(state.cwd, pathOverride.trim())
+    : buf.path
+  if (!target) {
+    setMessage(state, "E32: No file name (use :w <filename>)", "error")
+    return false
+  }
+  const res = writeFileLines(target, buf.lines)
+  if (res.error) {
+    setMessage(state, `Write failed: ${res.error}`, "error")
+    return false
+  }
+  buf.path = target
+  buf.name = basename(target)
+  buf.filetype = detectFiletype(target)
+  buf.modified = false
+  refreshExplorer(state)
+  setMessage(state, `"${formatDisplayPath(state.cwd, target)}" ${buf.lines.length}L, ${res.bytes}B written`, "success")
+  return true
+}
+
+function attemptQuit(state: EditorState, force: boolean): void {
+  if (!force) {
+    const dirty = state.buffers.find((b) => b.modified)
+    if (dirty) {
+      setMessage(state, `E37: No write since last change for "${dirty.name}" (add ! to override)`, "error")
+      return
+    }
+  }
+  state.shouldQuit = true
+}
+
+// ---------- Main Key Dispatcher ----------
+
+export function handleEditorKey(state: EditorState, key: Key, frame?: Frame): boolean {
+  if (key.event === "release") {
+    return false
+  }
+
+  // Handle mouse events first
+  if (key.name === "mouse" && key.mouse) {
+    return handleMouseEvent(state, key)
+  }
+
+  // Global Ctrl-C: cancel mode/overlay or hint quit
+  if (key.ctrl && key.base === "c") {
+    if (state.overlay.kind !== "none") {
+      closeOverlay(state)
+      return true
+    }
+    if (state.mode !== "normal") {
+      exitToNormal(state)
+      return true
+    }
+    if (state.leaderActive || state.pendingOp || state.pendingPrefix || state.countBuf || state.windowPrefix) {
+      clearPending(state)
+      return true
+    }
+    setMessage(state, "Type :qa! and press <Enter> to abandon all changes and exit", "info")
+    return true
+  }
+
+  // Global Ctrl-S: save current buffer
+  if (key.ctrl && key.base === "s") {
+    saveActiveBuffer(state)
+    return true
+  }
+
+  // Active overlay takes all keyboard input
+  if (state.overlay.kind !== "none") {
+    return handleOverlayKey(state, key)
+  }
+
+  // Command & Search modes take priority
+  if (state.mode === "command") {
+    return handleCommandKey(state, key)
+  }
+  if (state.mode === "search") {
+    return handleSearchKey(state, key)
+  }
+
+  // Explorer focus
+  if (state.focus === "explorer" && state.explorerOpen) {
+    return handleExplorerKey(state, key)
+  }
+
+  // Dashboard mode
+  if (state.showDashboard && state.mode === "normal") {
+    return handleDashboardKey(state, key)
+  }
+
+  // Editor modes
+  if (state.mode === "insert") {
+    return handleInsertKey(state, key)
+  }
+  if (state.mode === "replace") {
+    return handleReplaceKey(state, key)
+  }
+  if (state.mode === "visual" || state.mode === "visual-line") {
+    return handleVisualKey(state, key, frame)
+  }
+  return handleNormalKey(state, key, frame)
+}
+
+function exitToNormal(state: EditorState): void {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  if (state.mode === "insert") {
+    if (state.insertSessionBuffer.length > 0) {
+      state.lastEdit = { kind: "insert-text", count: 1, text: state.insertSessionBuffer }
+      state.insertSessionBuffer = ""
+    }
+    pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: Math.max(0, pane.cursor.col - 1) }, false)
+    pane.desiredCol = pane.cursor.col
+  }
+  pane.visualAnchor = null
+  state.mode = "normal"
+  clearPending(state)
+}
+
+function handleDashboardKey(state: EditorState, key: Key): boolean {
+  if (key.name === "char" && !key.ctrl && !key.alt) {
+    switch (key.text) {
+      case "f":
+        openOverlay(state, "files")
+        return true
+      case "g":
+        openOverlay(state, "grep")
+        return true
+      case "e":
+        state.explorerOpen = true
+        state.focus = "explorer"
+        refreshExplorer(state)
+        return true
+      case "n":
+        state.showDashboard = false
+        return true
+      case "i":
+        state.showDashboard = false
+        enterInsertMode(state)
+        return true
+      case "t":
+        openOverlay(state, "theme")
+        return true
+      case "?":
+        openOverlay(state, "help")
+        return true
+      case ":":
+        enterCommandMode(state, "")
+        return true
+      case "q":
+        attemptQuit(state, false)
+        return true
+      case " ":
+        state.leaderActive = true
+        return true
+    }
+  }
+  if (key.ctrl && key.base === "p") {
+    openOverlay(state, "files")
+    return true
+  }
+  if (key.ctrl && key.base === "n") {
+    state.explorerOpen = true
+    state.focus = "explorer"
+    refreshExplorer(state)
+    return true
+  }
+  if (state.leaderActive) {
+    return handleLeaderKey(state, key)
+  }
+  return true
+}
+
+// ---------- Normal Mode ----------
+
+function handleNormalKey(state: EditorState, key: Key, frame?: Frame): boolean {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+
+  if (key.name === "escape") {
+    clearPending(state)
+    state.message = null
+    return true
+  }
+
+  // Window prefix Ctrl-w
+  if (state.windowPrefix) {
+    state.windowPrefix = false
+    return handleWindowCommand(state, key)
+  }
+
+  // Leader <Space> chords
+  if (state.leaderActive) {
+    return handleLeaderKey(state, key)
+  }
+
+  // Single-char pending prefixes: f, F, t, T, r, g, z, i/a text-object
+  if (state.pendingPrefix.length > 0) {
+    return handlePendingPrefix(state, key, frame)
+  }
+
+  // Shortcuts with Ctrl
+  if (key.ctrl) {
+    const vp = getViewportSizeForPane(state, pane.id)
+    switch (key.base) {
+      case "w":
+        state.windowPrefix = true
+        return true
+      case "r": {
+        const next = redoBuffer(buf, pane.cursor)
+        if (next) {
+          pane.cursor = next
+          pane.desiredCol = next.col
+          ensureCursorVisible(state, pane, vp.rows, vp.cols)
+          setMessage(state, "Redo", "info")
+        } else {
+          setMessage(state, "Already at newest change", "info")
+        }
+        clearPending(state)
+        return true
+      }
+      case "d": {
+        const step = Math.max(1, Math.floor(vp.rows / 2))
+        pane.cursor.line = clamp(pane.cursor.line + step, 0, buf.lines.length - 1)
+        pane.scrollTop = clamp(pane.scrollTop + step, 0, Math.max(0, buf.lines.length - 1))
+        pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: firstNonBlank(buf.lines[pane.cursor.line]) }, false)
+        pane.desiredCol = pane.cursor.col
+        ensureCursorVisible(state, pane, vp.rows, vp.cols)
+        return true
+      }
+      case "u": {
+        const step = Math.max(1, Math.floor(vp.rows / 2))
+        pane.cursor.line = clamp(pane.cursor.line - step, 0, buf.lines.length - 1)
+        pane.scrollTop = Math.max(0, pane.scrollTop - step)
+        pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: firstNonBlank(buf.lines[pane.cursor.line]) }, false)
+        pane.desiredCol = pane.cursor.col
+        ensureCursorVisible(state, pane, vp.rows, vp.cols)
+        return true
+      }
+      case "f": {
+        const step = Math.max(1, vp.rows - 2)
+        pane.cursor.line = clamp(pane.cursor.line + step, 0, buf.lines.length - 1)
+        pane.scrollTop = clamp(pane.scrollTop + step, 0, Math.max(0, buf.lines.length - 1))
+        pane.cursor = clampCursor(buf, pane.cursor, false)
+        ensureCursorVisible(state, pane, vp.rows, vp.cols)
+        return true
+      }
+      case "b": {
+        const step = Math.max(1, vp.rows - 2)
+        pane.cursor.line = clamp(pane.cursor.line - step, 0, buf.lines.length - 1)
+        pane.scrollTop = Math.max(0, pane.scrollTop - step)
+        pane.cursor = clampCursor(buf, pane.cursor, false)
+        ensureCursorVisible(state, pane, vp.rows, vp.cols)
+        return true
+      }
+      case "p":
+        openOverlay(state, "files")
+        return true
+      case "n":
+        toggleExplorer(state)
+        return true
+      case "h":
+        movePaneFocus(state, -1)
+        return true
+      case "l":
+        movePaneFocus(state, 1)
+        return true
+      case "j":
+        movePaneFocus(state, 1)
+        return true
+      case "k":
+        movePaneFocus(state, -1)
+        return true
+    }
+    return false
+  }
+
+  // Named navigation keys
+  if (key.name === "left" || key.name === "right" || key.name === "up" || key.name === "down" ||
+      key.name === "home" || key.name === "end" || key.name === "pageup" || key.name === "pagedown") {
+    const motionMap: Record<string, string> = {
+      left: "h", right: "l", up: "k", down: "j",
+      home: "0", end: "$", pageup: "pageup", pagedown: "pagedown",
+    }
+    return applyMotionOrOperator(state, motionMap[key.name], frame)
+  }
+
+  if (key.name === "tab") {
+    cycleBuffer(state, key.shift ? -1 : 1)
+    return true
+  }
+
+  if (key.name !== "char") {
+    return false
+  }
+
+  const ch = key.text
+
+  // Digit counts (0 starts motion if no count active)
+  if (ch >= "1" && ch <= "9") {
+    state.countBuf += ch
+    return true
+  }
+  if (ch === "0" && state.countBuf.length > 0) {
+    state.countBuf += "0"
+    return true
+  }
+
+  // Leader key <Space> when not in operator-pending
+  if (ch === " " && state.pendingOp === "") {
+    state.leaderActive = true
+    return true
+  }
+
+  // Operator-pending handling
+  if (state.pendingOp.length > 0) {
+    const op = state.pendingOp
+    if (ch === op) {
+      const count = consumeCount(state, 1)
+      state.pendingOp = ""
+      executeLineOperator(state, op, count, frame)
+      return true
+    }
+    if (ch === "i" || ch === "a") {
+      state.pendingPrefix = ch
+      return true
+    }
+    if (ch === "g" || ch === "f" || ch === "F" || ch === "t" || ch === "T") {
+      state.pendingPrefix = ch
+      return true
+    }
+    return applyMotionOrOperator(state, ch, frame)
+  }
+
+  // Start operator-pending
+  if (ch === "d" || ch === "c" || ch === "y" || ch === ">" || ch === "<") {
+    state.pendingOp = ch
+    return true
+  }
+
+  // Multi-key prefixes
+  if (ch === "g" || ch === "z" || ch === "r" || ch === "f" || ch === "F" || ch === "t" || ch === "T" || ch === "[" || ch === "]") {
+    state.pendingPrefix = ch
+    return true
+  }
+
+  // Motions
+  if (
+    ch === "h" || ch === "j" || ch === "k" || ch === "l" ||
+    ch === "w" || ch === "W" || ch === "b" || ch === "B" ||
+    ch === "e" || ch === "E" || ch === "0" || ch === "^" ||
+    ch === "$" || ch === "G" || ch === "%" || ch === "{" ||
+    ch === "}" || ch === "H" || ch === "M" || ch === "L" ||
+    ch === ";" || ch === ","
+  ) {
+    return applyMotionOrOperator(state, ch, frame)
+  }
+
+  // Mode transitions & editing commands
+  const count = consumeCount(state, 1)
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  switch (ch) {
+    case "i":
+      enterInsertMode(state)
+      return true
+    case "I":
+      pane.cursor.col = firstNonBlank(buf.lines[pane.cursor.line] ?? "")
+      pane.desiredCol = pane.cursor.col
+      enterInsertMode(state)
+      return true
+    case "a": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      pane.cursor.col = Math.min(line.length, pane.cursor.col + (line.length > 0 ? 1 : 0))
+      pane.desiredCol = pane.cursor.col
+      enterInsertMode(state)
+      return true
+    }
+    case "A": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      pane.cursor.col = line.length
+      pane.desiredCol = pane.cursor.col
+      enterInsertMode(state)
+      return true
+    }
+    case "o": {
+      pushUndo(buf, pane.cursor)
+      const indent = leadingWhitespace(buf.lines[pane.cursor.line] ?? "")
+      buf.lines.splice(pane.cursor.line + 1, 0, indent)
+      buf.modified = true
+      pane.cursor = { line: pane.cursor.line + 1, col: indent.length }
+      pane.desiredCol = pane.cursor.col
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+      enterInsertMode(state, false)
+      return true
+    }
+    case "O": {
+      pushUndo(buf, pane.cursor)
+      const indent = leadingWhitespace(buf.lines[pane.cursor.line] ?? "")
+      buf.lines.splice(pane.cursor.line, 0, indent)
+      buf.modified = true
+      pane.cursor = { line: pane.cursor.line, col: indent.length }
+      pane.desiredCol = pane.cursor.col
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+      enterInsertMode(state, false)
+      return true
+    }
+    case "R":
+      pushUndo(buf, pane.cursor)
+      state.mode = "replace"
+      return true
+    case "v":
+      state.mode = "visual"
+      pane.visualAnchor = { line: pane.cursor.line, col: pane.cursor.col }
+      return true
+    case "V":
+      state.mode = "visual-line"
+      pane.visualAnchor = { line: pane.cursor.line, col: pane.cursor.col }
+      return true
+    case ":":
+      enterCommandMode(state, "")
+      return true
+    case "/":
+      enterSearchMode(state, 1)
+      return true
+    case "?":
+      enterSearchMode(state, -1)
+      return true
+    case "n":
+      if (state.search.pattern) {
+        state.search.active = true
+        jumpToSearchMatch(state, state.search.direction)
+      }
+      return true
+    case "N":
+      if (state.search.pattern) {
+        state.search.active = true
+        jumpToSearchMatch(state, state.search.direction === 1 ? -1 : 1)
+      }
+      return true
+    case "*":
+    case "#": {
+      const word = getWordUnderCursor(buf, pane.cursor)
+      if (word) {
+        state.search.pattern = word
+        state.search.direction = ch === "*" ? 1 : -1
+        state.search.active = true
+        jumpToSearchMatch(state, state.search.direction)
+      }
+      return true
+    }
+    case "x": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      if (line.length === 0) return true
+      pushUndo(buf, pane.cursor)
+      const endCol = Math.min(line.length - 1, pane.cursor.col + count - 1)
+      const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: endCol } }, true)
+      state.register = { text: res.deleted, linewise: false }
+      pane.cursor = res.cursor
+      pane.desiredCol = pane.cursor.col
+      state.lastEdit = { kind: "delete-char", count }
+      return true
+    }
+    case "X": {
+      if (pane.cursor.col === 0) return true
+      pushUndo(buf, pane.cursor)
+      const startCol = Math.max(0, pane.cursor.col - count)
+      const res = deleteRange(buf, {
+        start: { line: pane.cursor.line, col: startCol },
+        end: { line: pane.cursor.line, col: pane.cursor.col - 1 },
+      }, true)
+      state.register = { text: res.deleted, linewise: false }
+      pane.cursor = res.cursor
+      pane.desiredCol = pane.cursor.col
+      state.lastEdit = { kind: "delete-char-back", count }
+      return true
+    }
+    case "s": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      pushUndo(buf, pane.cursor)
+      if (line.length > 0) {
+        const endCol = Math.min(line.length - 1, pane.cursor.col + count - 1)
+        const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: endCol } }, true)
+        state.register = { text: res.deleted, linewise: false }
+      }
+      enterInsertMode(state, false)
+      return true
+    }
+    case "S": {
+      pushUndo(buf, pane.cursor)
+      const indent = leadingWhitespace(buf.lines[pane.cursor.line] ?? "")
+      const res = deleteLines(buf, pane.cursor.line, count)
+      state.register = { text: res.deleted, linewise: true }
+      buf.lines.splice(pane.cursor.line, 0, indent)
+      pane.cursor = { line: pane.cursor.line, col: indent.length }
+      enterInsertMode(state, false)
+      return true
+    }
+    case "D": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      if (line.length === 0) return true
+      pushUndo(buf, pane.cursor)
+      const res = deleteRange(buf, {
+        start: pane.cursor,
+        end: { line: pane.cursor.line, col: line.length - 1 },
+      }, true)
+      state.register = { text: res.deleted, linewise: false }
+      pane.cursor = res.cursor
+      pane.desiredCol = pane.cursor.col
+      state.lastEdit = { kind: "delete-to-eol", count: 1 }
+      return true
+    }
+    case "C": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      pushUndo(buf, pane.cursor)
+      if (pane.cursor.col < line.length) {
+        const deleted = line.slice(pane.cursor.col)
+        buf.lines[pane.cursor.line] = line.slice(0, pane.cursor.col)
+        buf.modified = true
+        state.register = { text: deleted, linewise: false }
+      }
+      enterInsertMode(state, false)
+      return true
+    }
+    case "Y": {
+      const yanked = yankLines(buf, pane.cursor.line, count)
+      state.register = { text: yanked, linewise: true }
+      frame?.copy(yanked)
+      setMessage(state, `${count} line${count > 1 ? "s" : ""} yanked`, "info")
+      return true
+    }
+    case "p":
+    case "P": {
+      pushUndo(buf, pane.cursor)
+      for (let i = 0; i < count; i++) {
+        pane.cursor = putRegister(buf, pane.cursor, state.register, ch === "P")
+      }
+      pane.desiredCol = pane.cursor.col
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+      state.lastEdit = { kind: ch === "p" ? "put-after" : "put-before", count }
+      return true
+    }
+    case "J": {
+      if (pane.cursor.line + 1 >= buf.lines.length) return true
+      pushUndo(buf, pane.cursor)
+      const joins = Math.max(1, count)
+      for (let i = 0; i < joins && pane.cursor.line + 1 < buf.lines.length; i++) {
+        const cur = buf.lines[pane.cursor.line]
+        const next = buf.lines[pane.cursor.line + 1].trimStart()
+        const joinCol = cur.length
+        buf.lines[pane.cursor.line] = cur.length > 0 && next.length > 0 ? `${cur} ${next}` : cur + next
+        buf.lines.splice(pane.cursor.line + 1, 1)
+        pane.cursor.col = joinCol
+      }
+      buf.modified = true
+      pane.desiredCol = pane.cursor.col
+      state.lastEdit = { kind: "join-lines", count: joins }
+      return true
+    }
+    case "~": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      if (line.length === 0) return true
+      pushUndo(buf, pane.cursor)
+      let out = line.slice(0, pane.cursor.col)
+      let col = pane.cursor.col
+      for (let i = 0; i < count && col < line.length; i++, col++) {
+        const c = line[col]
+        out += c === c.toUpperCase() ? c.toLowerCase() : c.toUpperCase()
+      }
+      out += line.slice(col)
+      buf.lines[pane.cursor.line] = out
+      buf.modified = true
+      pane.cursor = clampCursor(buf, { line: pane.cursor.line, col }, false)
+      pane.desiredCol = pane.cursor.col
+      state.lastEdit = { kind: "toggle-case", count }
+      return true
+    }
+    case "u": {
+      let moved = false
+      for (let i = 0; i < count; i++) {
+        const prev = undoBuffer(buf, pane.cursor)
+        if (!prev) break
+        pane.cursor = prev
+        moved = true
+      }
+      if (moved) {
+        pane.desiredCol = pane.cursor.col
+        ensureCursorVisible(state, pane, vp.rows, vp.cols)
+        setMessage(state, "Undo", "info")
+      } else {
+        setMessage(state, "Already at oldest change", "info")
+      }
+      return true
+    }
+    case ".":
+      repeatLastEdit(state, frame)
+      return true
+  }
+
+  return false
+}
+
+function handlePendingPrefix(state: EditorState, key: Key, frame?: Frame): boolean {
+  const prefix = state.pendingPrefix
+  state.pendingPrefix = ""
+
+  if (key.name !== "char") {
+    clearPending(state)
+    return true
+  }
+  const ch = key.text
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  // Text objects: diw, ci", yi(, etc.
+  if (prefix === "i" || prefix === "a") {
+    const op = state.pendingOp
+    state.pendingOp = ""
+    const range = findTextObjectRange(buf, pane.cursor, prefix, ch)
+    if (!range) {
+      clearPending(state)
+      return true
+    }
+    executeRangeOperator(state, op, range, true, frame)
+    if (op === "d") {
+      state.lastEdit = { kind: "delete-text-object", count: 1, textObj: prefix + ch }
+    }
+    return true
+  }
+
+  // r<char> single-char replace
+  if (prefix === "r") {
+    const count = consumeCount(state, 1)
+    const line = buf.lines[pane.cursor.line] ?? ""
+    if (pane.cursor.col + count <= line.length) {
+      pushUndo(buf, pane.cursor)
+      buf.lines[pane.cursor.line] =
+        line.slice(0, pane.cursor.col) + ch.repeat(count) + line.slice(pane.cursor.col + count)
+      buf.modified = true
+      pane.cursor.col = pane.cursor.col + count - 1
+      pane.desiredCol = pane.cursor.col
+      state.lastEdit = { kind: "replace-char", count, char: ch }
+    }
+    return true
+  }
+
+  // f / F / t / T
+  if (prefix === "f" || prefix === "F" || prefix === "t" || prefix === "T") {
+    const count = consumeCount(state, 1)
+    state.lastFind = { kind: prefix, char: ch }
+    const line = buf.lines[pane.cursor.line] ?? ""
+    const targetCol = findCharInLine(line, pane.cursor.col, ch, prefix, count)
+    if (targetCol === null) {
+      clearPending(state)
+      return true
+    }
+    const targetPos: Position = { line: pane.cursor.line, col: targetCol }
+    if (state.pendingOp) {
+      const op = state.pendingOp
+      state.pendingOp = ""
+      const range = normalizeRange(pane.cursor, targetPos)
+      executeRangeOperator(state, op, range, true, frame)
+    } else {
+      pane.cursor = targetPos
+      pane.desiredCol = targetCol
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    }
+    return true
+  }
+
+  // g prefix
+  if (prefix === "g") {
+    if (ch === "g") {
+      const targetLine = state.countBuf.length > 0 ? clamp(consumeCount(state, 1) - 1, 0, buf.lines.length - 1) : 0
+      const targetPos: Position = { line: targetLine, col: firstNonBlank(buf.lines[targetLine] ?? "") }
+      if (state.pendingOp) {
+        const op = state.pendingOp
+        state.pendingOp = ""
+        const startL = Math.min(pane.cursor.line, targetLine)
+        const endL = Math.max(pane.cursor.line, targetLine)
+        executeLineRangeOperator(state, op, startL, endL, frame)
+      } else {
+        pane.cursor = targetPos
+        pane.desiredCol = targetPos.col
+        ensureCursorVisible(state, pane, vp.rows, vp.cols)
+      }
+      return true
+    }
+    if (ch === "t") {
+      cycleBuffer(state, 1)
+      return true
+    }
+    if (ch === "T") {
+      cycleBuffer(state, -1)
+      return true
+    }
+    clearPending(state)
+    return true
+  }
+
+  // z prefix: zz, zt, zb
+  if (prefix === "z") {
+    if (ch === "z") {
+      pane.scrollTop = Math.max(0, pane.cursor.line - Math.floor(vp.rows / 2))
+    } else if (ch === "t") {
+      pane.scrollTop = pane.cursor.line
+    } else if (ch === "b") {
+      pane.scrollTop = Math.max(0, pane.cursor.line - vp.rows + 1)
+    }
+    clearPending(state)
+    return true
+  }
+
+  // [b / ]b buffer switching
+  if (prefix === "[" && ch === "b") {
+    cycleBuffer(state, -1)
+    return true
+  }
+  if (prefix === "]" && ch === "b") {
+    cycleBuffer(state, 1)
+    return true
+  }
+
+  clearPending(state)
+  return false
+}
+
+function handleLeaderKey(state: EditorState, key: Key): boolean {
+  if (key.name === "escape") {
+    clearPending(state)
+    return true
+  }
+  if (key.name !== "char") {
+    clearPending(state)
+    return true
+  }
+  const ch = key.text
+
+  // Second key of 2-key leader chords (<Space>f*, <Space>b*, <Space>t*)
+  if (state.pendingPrefix === "leader:f") {
+    clearPending(state)
+    if (ch === "f") openOverlay(state, "files")
+    else if (ch === "g") openOverlay(state, "grep")
+    else if (ch === "b") openOverlay(state, "buffers")
+    return true
+  }
+  if (state.pendingPrefix === "leader:b") {
+    clearPending(state)
+    if (ch === "d") deleteCurrentBuffer(state, false)
+    else if (ch === "n") cycleBuffer(state, 1)
+    else if (ch === "p") cycleBuffer(state, -1)
+    return true
+  }
+  if (state.pendingPrefix === "leader:t") {
+    clearPending(state)
+    if (ch === "h") openOverlay(state, "theme")
+    else if (ch === "n") {
+      state.options.relativenumber = !state.options.relativenumber
+      setMessage(state, `relativenumber=${state.options.relativenumber}`, "info")
+    }
+    return true
+  }
+
+  // First key after <Space>
+  switch (ch) {
+    case " ":
+      clearPending(state)
+      openOverlay(state, "files")
+      return true
+    case "/":
+      clearPending(state)
+      openOverlay(state, "grep")
+      return true
+    case ",":
+      clearPending(state)
+      openOverlay(state, "buffers")
+      return true
+    case "f":
+      state.pendingPrefix = "leader:f"
+      return true
+    case "b":
+      state.pendingPrefix = "leader:b"
+      return true
+    case "t":
+      state.pendingPrefix = "leader:t"
+      return true
+    case "e":
+      clearPending(state)
+      toggleExplorer(state)
+      return true
+    case "w":
+      clearPending(state)
+      saveActiveBuffer(state)
+      return true
+    case "q":
+      clearPending(state)
+      closeActivePane(state, false)
+      return true
+    case "v":
+      clearPending(state)
+      splitPane(state, "vertical")
+      return true
+    case "s":
+      clearPending(state)
+      splitPane(state, "horizontal")
+      return true
+    case "h":
+    case "?":
+      clearPending(state)
+      openOverlay(state, "help")
+      return true
+    default:
+      clearPending(state)
+      return true
+  }
+}
+
+function handleWindowCommand(state: EditorState, key: Key): boolean {
+  if (key.name !== "char") return true
+  switch (key.text) {
+    case "v":
+      splitPane(state, "vertical")
+      return true
+    case "s":
+      splitPane(state, "horizontal")
+      return true
+    case "c":
+    case "q":
+      closeActivePane(state, false)
+      return true
+    case "h":
+    case "k":
+      movePaneFocus(state, -1)
+      return true
+    case "l":
+    case "j":
+    case "w":
+      movePaneFocus(state, 1)
+      return true
+    case "=":
+      state.layout.ratio = 0.5
+      return true
+  }
+  return true
+}
+
+function movePaneFocus(state: EditorState, delta: 1 | -1): void {
+  if (state.focus === "explorer" && delta === 1) {
+    state.focus = "editor"
+    return
+  }
+  const ids = state.layout.paneIds
+  if (ids.length <= 1) {
+    if (delta === -1 && state.explorerOpen) {
+      state.focus = "explorer"
+    }
+    return
+  }
+  const idx = ids.indexOf(state.activePaneId)
+  if (delta === -1 && idx === 0 && state.explorerOpen) {
+    state.focus = "explorer"
+    return
+  }
+  const next = (idx + delta + ids.length) % ids.length
+  state.activePaneId = ids[next]
+  state.focus = "editor"
+}
+
+function computeMotionTarget(state: EditorState, motion: string, count: number): {
+  pos: Position
+  linewise: boolean
+  inclusive: boolean
+} | null {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const vp = getViewportSizeForPane(state, pane.id)
+  let pos: Position = { line: pane.cursor.line, col: pane.cursor.col }
+  let linewise = false
+  let inclusive = false
+
+  switch (motion) {
+    case "h":
+      pos.col = Math.max(0, pos.col - count)
+      break
+    case "l": {
+      const maxC = Math.max(0, (buf.lines[pos.line]?.length ?? 1) - 1)
+      pos.col = Math.min(maxC, pos.col + count)
+      inclusive = true
+      break
+    }
+    case "j":
+      pos.line = clamp(pos.line + count, 0, buf.lines.length - 1)
+      pos.col = clamp(pane.desiredCol, 0, Math.max(0, (buf.lines[pos.line]?.length ?? 1) - 1))
+      linewise = true
+      break
+    case "k":
+      pos.line = clamp(pos.line - count, 0, buf.lines.length - 1)
+      pos.col = clamp(pane.desiredCol, 0, Math.max(0, (buf.lines[pos.line]?.length ?? 1) - 1))
+      linewise = true
+      break
+    case "w":
+    case "W":
+      for (let i = 0; i < count; i++) pos = moveWordForward(buf, pos, motion === "W")
+      break
+    case "b":
+    case "B":
+      for (let i = 0; i < count; i++) pos = moveWordBackward(buf, pos, motion === "B")
+      break
+    case "e":
+    case "E":
+      for (let i = 0; i < count; i++) pos = moveWordEnd(buf, pos, motion === "E")
+      inclusive = true
+      break
+    case "0":
+      pos.col = 0
+      break
+    case "^":
+      pos.col = firstNonBlank(buf.lines[pos.line] ?? "")
+      break
+    case "$":
+      pos.col = Math.max(0, (buf.lines[pos.line]?.length ?? 1) - 1)
+      inclusive = true
+      break
+    case "G": {
+      const targetLine = state.countBuf.length > 0 || count > 1
+        ? clamp(count - 1, 0, buf.lines.length - 1)
+        : buf.lines.length - 1
+      pos = { line: targetLine, col: firstNonBlank(buf.lines[targetLine] ?? "") }
+      linewise = true
+      break
+    }
+    case "H":
+      pos.line = clamp(pane.scrollTop, 0, buf.lines.length - 1)
+      pos.col = firstNonBlank(buf.lines[pos.line] ?? "")
+      linewise = true
+      break
+    case "M":
+      pos.line = clamp(pane.scrollTop + Math.floor(vp.rows / 2), 0, buf.lines.length - 1)
+      pos.col = firstNonBlank(buf.lines[pos.line] ?? "")
+      linewise = true
+      break
+    case "L":
+      pos.line = clamp(pane.scrollTop + vp.rows - 1, 0, buf.lines.length - 1)
+      pos.col = firstNonBlank(buf.lines[pos.line] ?? "")
+      linewise = true
+      break
+    case "%": {
+      const matched = findMatchingBracket(buf, pos)
+      if (!matched) return null
+      pos = matched
+      inclusive = true
+      break
+    }
+    case "{":
+      for (let i = 0; i < count; i++) pos = moveParagraph(buf, pos, -1)
+      linewise = true
+      break
+    case "}":
+      for (let i = 0; i < count; i++) pos = moveParagraph(buf, pos, 1)
+      linewise = true
+      break
+    case ";":
+    case ",": {
+      if (!state.lastFind) return null
+      let kind = state.lastFind.kind
+      if (motion === ",") {
+        kind = kind === "f" ? "F" : kind === "F" ? "f" : kind === "t" ? "T" : "t"
+      }
+      const nextCol = findCharInLine(buf.lines[pos.line] ?? "", pos.col, state.lastFind.char, kind, count)
+      if (nextCol === null) return null
+      pos.col = nextCol
+      inclusive = true
+      break
+    }
+    case "pageup":
+      pos.line = clamp(pos.line - vp.rows, 0, buf.lines.length - 1)
+      pos.col = firstNonBlank(buf.lines[pos.line] ?? "")
+      break
+    case "pagedown":
+      pos.line = clamp(pos.line + vp.rows, 0, buf.lines.length - 1)
+      pos.col = firstNonBlank(buf.lines[pos.line] ?? "")
+      break
+    default:
+      return null
+  }
+
+  return { pos, linewise, inclusive }
+}
+
+function applyMotionOrOperator(state: EditorState, motion: string, frame?: Frame): boolean {
+  const hadCount = state.countBuf.length > 0
+  const count = consumeCount(state, 1)
+  const effectiveCount = motion === "G" && !hadCount ? 0 : count
+  const target = computeMotionTarget(state, motion, effectiveCount === 0 ? 1 : effectiveCount)
+  if (!target) {
+    clearPending(state)
+    return false
+  }
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  if (motion === "G" && !hadCount) {
+    target.pos = { line: buf.lines.length - 1, col: firstNonBlank(buf.lines[buf.lines.length - 1] ?? "") }
+  }
+
+  if (state.pendingOp) {
+    const op = state.pendingOp
+    state.pendingOp = ""
+    if (target.linewise) {
+      const s = Math.min(pane.cursor.line, target.pos.line)
+      const e = Math.max(pane.cursor.line, target.pos.line)
+      executeLineRangeOperator(state, op, s, e, frame)
+    } else {
+      const range = normalizeRange(pane.cursor, target.pos)
+      executeRangeOperator(state, op, range, target.inclusive, frame)
+      if (op === "d") {
+        state.lastEdit = { kind: "delete-motion", count, motion }
+      }
+    }
+    return true
+  }
+
+  pane.cursor = clampCursor(buf, target.pos, false)
+  if (motion !== "j" && motion !== "k") {
+    pane.desiredCol = pane.cursor.col
+  }
+  const vp = getViewportSizeForPane(state, pane.id)
+  ensureCursorVisible(state, pane, vp.rows, vp.cols)
+  return true
+}
+
+function executeLineOperator(state: EditorState, op: string, count: number, frame?: Frame): void {
+  const pane = getActivePane(state)
+  const startLine = pane.cursor.line
+  const endLine = Math.min(getActiveBuffer(state).lines.length - 1, startLine + count - 1)
+  executeLineRangeOperator(state, op, startLine, endLine, frame)
+  if (op === "d") state.lastEdit = { kind: "delete-lines", count }
+  else if (op === ">") state.lastEdit = { kind: "indent-lines", count }
+  else if (op === "<") state.lastEdit = { kind: "dedent-lines", count }
+}
+
+function executeLineRangeOperator(
+  state: EditorState,
+  op: string,
+  startLine: number,
+  endLine: number,
+  frame?: Frame,
+): void {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const count = endLine - startLine + 1
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  if (op === "y") {
+    const yanked = yankLines(buf, startLine, count)
+    state.register = { text: yanked, linewise: true }
+    frame?.copy(yanked)
+    setMessage(state, `${count} line${count > 1 ? "s" : ""} yanked`, "info")
+    return
+  }
+  if (op === "d") {
+    pushUndo(buf, pane.cursor)
+    const res = deleteLines(buf, startLine, count)
+    state.register = { text: res.deleted, linewise: true }
+    pane.cursor = res.cursor
+    pane.desiredCol = pane.cursor.col
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return
+  }
+  if (op === "c") {
+    pushUndo(buf, pane.cursor)
+    const indent = leadingWhitespace(buf.lines[startLine] ?? "")
+    const res = deleteLines(buf, startLine, count)
+    state.register = { text: res.deleted, linewise: true }
+    buf.lines.splice(startLine, 0, indent)
+    pane.cursor = { line: startLine, col: indent.length }
+    pane.desiredCol = pane.cursor.col
+    enterInsertMode(state, false)
+    return
+  }
+  if (op === ">" || op === "<") {
+    pushUndo(buf, pane.cursor)
+    indentLines(buf, startLine, endLine, state.options.tabstop, op === "<")
+    pane.cursor = { line: startLine, col: firstNonBlank(buf.lines[startLine] ?? "") }
+    pane.desiredCol = pane.cursor.col
+  }
+}
+
+function executeRangeOperator(
+  state: EditorState,
+  op: string,
+  range: Range,
+  inclusiveEnd: boolean,
+  frame?: Frame,
+): void {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  if (op === "y") {
+    const yanked = extractRangeText(buf, range, inclusiveEnd)
+    state.register = { text: yanked, linewise: false }
+    frame?.copy(yanked)
+    setMessage(state, `Yanked ${yanked.length} chars`, "info")
+    return
+  }
+  if (op === "d" || op === "c") {
+    pushUndo(buf, pane.cursor)
+    const res = deleteRange(buf, range, inclusiveEnd)
+    state.register = { text: res.deleted, linewise: false }
+    if (op === "c") {
+      pane.cursor = clampCursor(buf, range.start, true)
+      pane.desiredCol = pane.cursor.col
+      enterInsertMode(state, false)
+    } else {
+      pane.cursor = res.cursor
+      pane.desiredCol = pane.cursor.col
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    }
+    return
+  }
+  if (op === ">" || op === "<") {
+    pushUndo(buf, pane.cursor)
+    indentLines(buf, range.start.line, range.end.line, state.options.tabstop, op === "<")
+  }
+}
+
+function repeatLastEdit(state: EditorState, frame?: Frame): void {
+  const edit = state.lastEdit
+  if (!edit) return
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  switch (edit.kind) {
+    case "delete-lines":
+      executeLineOperator(state, "d", edit.count, frame)
+      break
+    case "indent-lines":
+      executeLineOperator(state, ">", edit.count, frame)
+      break
+    case "dedent-lines":
+      executeLineOperator(state, "<", edit.count, frame)
+      break
+    case "delete-char": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      if (line.length === 0) return
+      pushUndo(buf, pane.cursor)
+      const endCol = Math.min(line.length - 1, pane.cursor.col + edit.count - 1)
+      const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: endCol } }, true)
+      state.register = { text: res.deleted, linewise: false }
+      pane.cursor = res.cursor
+      break
+    }
+    case "delete-char-back": {
+      if (pane.cursor.col === 0) return
+      pushUndo(buf, pane.cursor)
+      const startCol = Math.max(0, pane.cursor.col - edit.count)
+      const res = deleteRange(buf, {
+        start: { line: pane.cursor.line, col: startCol },
+        end: { line: pane.cursor.line, col: pane.cursor.col - 1 },
+      }, true)
+      pane.cursor = res.cursor
+      break
+    }
+    case "delete-to-eol": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      if (line.length === 0) return
+      pushUndo(buf, pane.cursor)
+      const res = deleteRange(buf, { start: pane.cursor, end: { line: pane.cursor.line, col: line.length - 1 } }, true)
+      state.register = { text: res.deleted, linewise: false }
+      pane.cursor = res.cursor
+      break
+    }
+    case "replace-char": {
+      const line = buf.lines[pane.cursor.line] ?? ""
+      const ch = edit.char ?? ""
+      if (ch && pane.cursor.col + edit.count <= line.length) {
+        pushUndo(buf, pane.cursor)
+        buf.lines[pane.cursor.line] =
+          line.slice(0, pane.cursor.col) + ch.repeat(edit.count) + line.slice(pane.cursor.col + edit.count)
+        buf.modified = true
+      }
+      break
+    }
+    case "put-after":
+    case "put-before":
+      pushUndo(buf, pane.cursor)
+      pane.cursor = putRegister(buf, pane.cursor, state.register, edit.kind === "put-before")
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+      break
+    case "insert-text": {
+      if (!edit.text) return
+      pushUndo(buf, pane.cursor)
+      insertRawText(buf, pane, edit.text)
+      pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: Math.max(0, pane.cursor.col - 1) }, false)
+      break
+    }
+    case "delete-text-object": {
+      if (!edit.textObj || edit.textObj.length < 2) return
+      const mod = edit.textObj[0] as "i" | "a"
+      const target = edit.textObj[1]
+      const range = findTextObjectRange(buf, pane.cursor, mod, target)
+      if (range) executeRangeOperator(state, "d", range, true, frame)
+      break
+    }
+    case "delete-motion": {
+      if (!edit.motion) return
+      state.pendingOp = "d"
+      state.countBuf = String(edit.count)
+      applyMotionOrOperator(state, edit.motion, frame)
+      break
+    }
+  }
+}
+
+// ---------- Insert & Replace Modes ----------
+
+function enterInsertMode(state: EditorState, saveUndo = true): void {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  if (saveUndo) {
+    pushUndo(buf, pane.cursor)
+  }
+  state.mode = "insert"
+  state.insertSessionBuffer = ""
+  clearPending(state)
+}
+
+function insertRawText(buf: BufferState, pane: PaneState, text: string): void {
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+  const parts = normalized.split("\n")
+  const line = buf.lines[pane.cursor.line] ?? ""
+  const before = line.slice(0, pane.cursor.col)
+  const after = line.slice(pane.cursor.col)
+
+  if (parts.length === 1) {
+    buf.lines[pane.cursor.line] = before + parts[0] + after
+    pane.cursor.col += parts[0].length
+  } else {
+    const inserted = [
+      before + parts[0],
+      ...parts.slice(1, -1),
+      parts[parts.length - 1] + after,
+    ]
+    buf.lines.splice(pane.cursor.line, 1, ...inserted)
+    pane.cursor.line += parts.length - 1
+    pane.cursor.col = parts[parts.length - 1].length
+  }
+  pane.desiredCol = pane.cursor.col
+  buf.modified = true
+}
+
+function handleInsertKey(state: EditorState, key: Key): boolean {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  if (key.name === "escape" || (key.ctrl && key.base === "[")) {
+    exitToNormal(state)
+    return true
+  }
+
+  if (key.name === "paste") {
+    insertRawText(buf, pane, key.text)
+    state.insertSessionBuffer += key.text
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return true
+  }
+
+  if (key.name === "enter" || key.name === "newline") {
+    const line = buf.lines[pane.cursor.line] ?? ""
+    const before = line.slice(0, pane.cursor.col)
+    const after = line.slice(pane.cursor.col)
+    const baseIndent = leadingWhitespace(before)
+    const trimmed = before.trimEnd()
+    const extraIndent =
+      trimmed.endsWith("{") || trimmed.endsWith("[") || trimmed.endsWith("(") || trimmed.endsWith(":")
+        ? " ".repeat(state.options.tabstop)
+        : ""
+    const nextIndent = baseIndent + extraIndent
+    buf.lines[pane.cursor.line] = before
+    buf.lines.splice(pane.cursor.line + 1, 0, nextIndent + after.trimStart())
+    pane.cursor.line++
+    pane.cursor.col = nextIndent.length
+    pane.desiredCol = pane.cursor.col
+    buf.modified = true
+    state.insertSessionBuffer += "\n" + nextIndent
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return true
+  }
+
+  if (key.name === "tab") {
+    const spaces = " ".repeat(state.options.tabstop)
+    insertRawText(buf, pane, spaces)
+    state.insertSessionBuffer += spaces
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return true
+  }
+
+  if (key.name === "backspace") {
+    const line = buf.lines[pane.cursor.line] ?? ""
+    if (pane.cursor.col > 0) {
+      buf.lines[pane.cursor.line] = line.slice(0, pane.cursor.col - 1) + line.slice(pane.cursor.col)
+      pane.cursor.col--
+      buf.modified = true
+    } else if (pane.cursor.line > 0) {
+      const prevLine = buf.lines[pane.cursor.line - 1]
+      const joinCol = prevLine.length
+      buf.lines[pane.cursor.line - 1] = prevLine + line
+      buf.lines.splice(pane.cursor.line, 1)
+      pane.cursor.line--
+      pane.cursor.col = joinCol
+      buf.modified = true
+    }
+    pane.desiredCol = pane.cursor.col
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return true
+  }
+
+  if (key.name === "delete") {
+    const line = buf.lines[pane.cursor.line] ?? ""
+    if (pane.cursor.col < line.length) {
+      buf.lines[pane.cursor.line] = line.slice(0, pane.cursor.col) + line.slice(pane.cursor.col + 1)
+      buf.modified = true
+    } else if (pane.cursor.line + 1 < buf.lines.length) {
+      buf.lines[pane.cursor.line] = line + buf.lines[pane.cursor.line + 1]
+      buf.lines.splice(pane.cursor.line + 1, 1)
+      buf.modified = true
+    }
+    return true
+  }
+
+  if (key.ctrl && key.base === "w") {
+    const line = buf.lines[pane.cursor.line] ?? ""
+    let col = pane.cursor.col
+    while (col > 0 && line[col - 1] === " ") col--
+    while (col > 0 && line[col - 1] !== " ") col--
+    buf.lines[pane.cursor.line] = line.slice(0, col) + line.slice(pane.cursor.col)
+    pane.cursor.col = col
+    pane.desiredCol = col
+    buf.modified = true
+    return true
+  }
+
+  if (key.ctrl && key.base === "u") {
+    const line = buf.lines[pane.cursor.line] ?? ""
+    buf.lines[pane.cursor.line] = line.slice(pane.cursor.col)
+    pane.cursor.col = 0
+    pane.desiredCol = 0
+    buf.modified = true
+    return true
+  }
+
+  // Arrow keys in insert mode
+  if (key.name === "left") {
+    if (pane.cursor.col > 0) pane.cursor.col--
+    pane.desiredCol = pane.cursor.col
+    return true
+  }
+  if (key.name === "right") {
+    const line = buf.lines[pane.cursor.line] ?? ""
+    if (pane.cursor.col < line.length) pane.cursor.col++
+    pane.desiredCol = pane.cursor.col
+    return true
+  }
+  if (key.name === "up") {
+    if (pane.cursor.line > 0) pane.cursor.line--
+    pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: pane.desiredCol }, true)
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return true
+  }
+  if (key.name === "down") {
+    if (pane.cursor.line + 1 < buf.lines.length) pane.cursor.line++
+    pane.cursor = clampCursor(buf, { line: pane.cursor.line, col: pane.desiredCol }, true)
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return true
+  }
+  if (key.name === "home") {
+    pane.cursor.col = 0
+    pane.desiredCol = 0
+    return true
+  }
+  if (key.name === "end") {
+    pane.cursor.col = (buf.lines[pane.cursor.line] ?? "").length
+    pane.desiredCol = pane.cursor.col
+    return true
+  }
+
+  if (key.name === "char" && !key.ctrl && !key.alt && key.text.length > 0) {
+    insertRawText(buf, pane, key.text)
+    state.insertSessionBuffer += key.text
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    return true
+  }
+
+  return false
+}
+
+function handleReplaceKey(state: EditorState, key: Key): boolean {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  if (key.name === "escape") {
+    state.mode = "normal"
+    pane.cursor = clampCursor(buf, pane.cursor, false)
+    return true
+  }
+  if (key.name === "backspace") {
+    if (pane.cursor.col > 0) pane.cursor.col--
+    return true
+  }
+  if (key.name === "char" && !key.ctrl && !key.alt && key.text.length > 0) {
+    const line = buf.lines[pane.cursor.line] ?? ""
+    const before = line.slice(0, pane.cursor.col)
+    const after = pane.cursor.col + 1 < line.length ? line.slice(pane.cursor.col + 1) : ""
+    buf.lines[pane.cursor.line] = before + key.text + after
+    pane.cursor.col += key.text.length
+    pane.desiredCol = pane.cursor.col
+    buf.modified = true
+    return true
+  }
+  return false
+}
+
+// ---------- Visual Mode ----------
+
+export function getVisualRange(pane: PaneState, mode: EditorState["mode"], buf: BufferState): Range | null {
+  if ((mode !== "visual" && mode !== "visual-line") || !pane.visualAnchor) {
+    return null
+  }
+  const norm = normalizeRange(pane.visualAnchor, pane.cursor)
+  if (mode === "visual-line") {
+    const endLineText = buf.lines[norm.end.line] ?? ""
+    return {
+      start: { line: norm.start.line, col: 0 },
+      end: { line: norm.end.line, col: Math.max(0, endLineText.length - 1) },
+    }
+  }
+  return norm
+}
+
+function handleVisualKey(state: EditorState, key: Key, frame?: Frame): boolean {
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  if (key.name === "escape") {
+    exitToNormal(state)
+    return true
+  }
+
+  // Handle pending text-object in visual mode (viw, vi", etc.)
+  if (state.pendingPrefix === "i" || state.pendingPrefix === "a") {
+    const mod = state.pendingPrefix
+    state.pendingPrefix = ""
+    if (key.name === "char") {
+      const range = findTextObjectRange(buf, pane.cursor, mod, key.text)
+      if (range) {
+        pane.visualAnchor = range.start
+        pane.cursor = range.end
+        pane.desiredCol = range.end.col
+      }
+    }
+    return true
+  }
+
+  if (state.pendingPrefix === "g") {
+    state.pendingPrefix = ""
+    if (key.name === "char" && key.text === "g") {
+      pane.cursor = { line: 0, col: 0 }
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    }
+    return true
+  }
+
+  if (key.name === "left" || key.name === "right" || key.name === "up" || key.name === "down") {
+    const map: Record<string, string> = { left: "h", right: "l", up: "k", down: "j" }
+    const target = computeMotionTarget(state, map[key.name], 1)
+    if (target) {
+      pane.cursor = clampCursor(buf, target.pos, false)
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    }
+    return true
+  }
+
+  if (key.name !== "char") return false
+  const ch = key.text
+
+  // Digit counts in Visual mode (e.g. 4l, 3j, 2w)
+  if (ch >= "1" && ch <= "9") {
+    state.countBuf += ch
+    return true
+  }
+  if (ch === "0" && state.countBuf.length > 0) {
+    state.countBuf += "0"
+    return true
+  }
+
+  if (ch === "v" && state.mode === "visual") {
+    exitToNormal(state)
+    return true
+  }
+  if (ch === "V" && state.mode === "visual-line") {
+    exitToNormal(state)
+    return true
+  }
+  if (ch === "v") {
+    state.mode = "visual"
+    return true
+  }
+  if (ch === "V") {
+    state.mode = "visual-line"
+    return true
+  }
+  if (ch === "i" || ch === "a" || ch === "g") {
+    state.pendingPrefix = ch
+    return true
+  }
+  if (ch === "o" && pane.visualAnchor) {
+    const tmp = pane.visualAnchor
+    pane.visualAnchor = { line: pane.cursor.line, col: pane.cursor.col }
+    pane.cursor = tmp
+    pane.desiredCol = tmp.col
+    return true
+  }
+  if (ch === ":") {
+    enterCommandMode(state, "'<,'>")
+    return true
+  }
+
+  // Visual motions
+  if ("hjklwWbBeE0^$G%{}HML".includes(ch)) {
+    const hadCount = state.countBuf.length > 0
+    const count = consumeCount(state, 1)
+    const target = computeMotionTarget(state, ch, count)
+    if (target) {
+      if (ch === "G" && !hadCount) {
+        target.pos = { line: buf.lines.length - 1, col: Math.max(0, (buf.lines[buf.lines.length - 1]?.length ?? 1) - 1) }
+      }
+      pane.cursor = clampCursor(buf, target.pos, false)
+      if (ch !== "j" && ch !== "k") pane.desiredCol = pane.cursor.col
+      ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    }
+    return true
+  }
+
+  const range = getVisualRange(pane, state.mode, buf)
+  if (!range) return false
+
+  if (ch === "y") {
+    if (state.mode === "visual-line") {
+      const count = range.end.line - range.start.line + 1
+      const yanked = yankLines(buf, range.start.line, count)
+      state.register = { text: yanked, linewise: true }
+      frame?.copy(yanked)
+      setMessage(state, `${count} line${count > 1 ? "s" : ""} yanked`, "info")
+    } else {
+      const yanked = extractRangeText(buf, range, true)
+      state.register = { text: yanked, linewise: false }
+      frame?.copy(yanked)
+      setMessage(state, `Yanked ${yanked.length} chars`, "info")
+    }
+    pane.cursor = range.start
+    exitToNormal(state)
+    return true
+  }
+
+  if (ch === "d" || ch === "x" || ch === "c") {
+    if (state.mode === "visual-line") {
+      const count = range.end.line - range.start.line + 1
+      executeLineRangeOperator(state, ch === "c" ? "c" : "d", range.start.line, range.end.line, frame)
+      pane.visualAnchor = null
+      if (ch !== "c") state.mode = "normal"
+      setMessage(state, `${count} line${count > 1 ? "s" : ""} ${ch === "c" ? "changed" : "deleted"}`, "info")
+    } else {
+      executeRangeOperator(state, ch === "c" ? "c" : "d", range, true, frame)
+      pane.visualAnchor = null
+      if (ch !== "c") state.mode = "normal"
+    }
+    return true
+  }
+
+  if (ch === ">" || ch === "<") {
+    pushUndo(buf, pane.cursor)
+    indentLines(buf, range.start.line, range.end.line, state.options.tabstop, ch === "<")
+    pane.cursor = { line: range.start.line, col: firstNonBlank(buf.lines[range.start.line] ?? "") }
+    exitToNormal(state)
+    return true
+  }
+
+  if (ch === "~") {
+    pushUndo(buf, pane.cursor)
+    for (let l = range.start.line; l <= range.end.line; l++) {
+      const line = buf.lines[l]
+      const sCol = l === range.start.line ? range.start.col : 0
+      const eCol = l === range.end.line ? Math.min(line.length - 1, range.end.col) : line.length - 1
+      let out = line.slice(0, sCol)
+      for (let c = sCol; c <= eCol; c++) {
+        const ch2 = line[c]
+        out += ch2 === ch2.toUpperCase() ? ch2.toLowerCase() : ch2.toUpperCase()
+      }
+      out += line.slice(eCol + 1)
+      buf.lines[l] = out
+    }
+    buf.modified = true
+    pane.cursor = range.start
+    exitToNormal(state)
+    return true
+  }
+
+  return false
+}
+
+// ---------- Command Mode (:) ----------
+
+function enterCommandMode(state: EditorState, initial: string): void {
+  clearPending(state)
+  state.mode = "command"
+  state.commandInput = initial
+  state.commandCursor = initial.length
+  state.commandHistoryIndex = -1
+}
+
+function handleCommandKey(state: EditorState, key: Key): boolean {
+  if (key.name === "escape") {
+    state.mode = "normal"
+    state.commandInput = ""
+    return true
+  }
+  if (key.name === "enter" || key.name === "newline") {
+    const cmd = state.commandInput.trim()
+    state.mode = "normal"
+    state.commandInput = ""
+    if (cmd.length > 0) {
+      state.commandHistory.push(cmd)
+      executeExCommand(state, cmd)
+    }
+    return true
+  }
+  if (key.name === "backspace") {
+    if (state.commandCursor > 0) {
+      state.commandInput =
+        state.commandInput.slice(0, state.commandCursor - 1) +
+        state.commandInput.slice(state.commandCursor)
+      state.commandCursor--
+    } else if (state.commandInput.length === 0) {
+      state.mode = "normal"
+    }
+    return true
+  }
+  if (key.name === "left") {
+    if (state.commandCursor > 0) state.commandCursor--
+    return true
+  }
+  if (key.name === "right") {
+    if (state.commandCursor < state.commandInput.length) state.commandCursor++
+    return true
+  }
+  if (key.name === "up") {
+    if (state.commandHistory.length > 0) {
+      if (state.commandHistoryIndex === -1) {
+        state.commandHistoryIndex = state.commandHistory.length - 1
+      } else if (state.commandHistoryIndex > 0) {
+        state.commandHistoryIndex--
+      }
+      state.commandInput = state.commandHistory[state.commandHistoryIndex]
+      state.commandCursor = state.commandInput.length
+    }
+    return true
+  }
+  if (key.name === "down") {
+    if (state.commandHistoryIndex !== -1) {
+      if (state.commandHistoryIndex + 1 < state.commandHistory.length) {
+        state.commandHistoryIndex++
+        state.commandInput = state.commandHistory[state.commandHistoryIndex]
+      } else {
+        state.commandHistoryIndex = -1
+        state.commandInput = ""
+      }
+      state.commandCursor = state.commandInput.length
+    }
+    return true
+  }
+  if (key.name === "tab") {
+    const input = state.commandInput
+    if (!input.includes(" ")) {
+      const match = EX_COMMANDS.find((c) => c.startsWith(input))
+      if (match) {
+        state.commandInput = match
+        state.commandCursor = match.length
+      }
+    } else {
+      const spaceIdx = input.indexOf(" ")
+      const prefix = input.slice(0, spaceIdx + 1)
+      const arg = input.slice(spaceIdx + 1)
+      if (state.projectFiles.length === 0) refreshProjectFiles(state)
+      const fileMatch = state.projectFiles.find((f) => f.startsWith(arg))
+      if (fileMatch) {
+        state.commandInput = prefix + fileMatch
+        state.commandCursor = state.commandInput.length
+      }
+    }
+    return true
+  }
+  if (key.name === "char" && !key.ctrl && !key.alt) {
+    state.commandInput =
+      state.commandInput.slice(0, state.commandCursor) +
+      key.text +
+      state.commandInput.slice(state.commandCursor)
+    state.commandCursor += key.text.length
+    return true
+  }
+  return false
+}
+
+export function executeExCommand(state: EditorState, rawCmd: string): void {
+  const cmd = rawCmd.trim()
+  const pane = getActivePane(state)
+  const buf = getActiveBuffer(state)
+  const vp = getViewportSizeForPane(state, pane.id)
+
+  // Jump to line number :<N>
+  if (/^\d+$/.test(cmd)) {
+    const lineNum = clamp(Number.parseInt(cmd, 10) - 1, 0, buf.lines.length - 1)
+    pane.cursor = { line: lineNum, col: firstNonBlank(buf.lines[lineNum] ?? "") }
+    pane.desiredCol = pane.cursor.col
+    ensureCursorVisible(state, pane, vp.rows, vp.cols)
+    state.showDashboard = false
+    return
+  }
+
+  // Substitute: :s/pat/rep/[gi], :%s/pat/rep/[gi], :'<,'>s/pat/rep/[gi]
+  let subRangeStart = pane.cursor.line
+  let subRangeEnd = pane.cursor.line
+  let subBody = ""
+  if (cmd.startsWith("%s/")) {
+    subRangeStart = 0
+    subRangeEnd = buf.lines.length - 1
+    subBody = cmd.slice(3)
+  } else if (cmd.startsWith("'<,'>s/")) {
+    const range = getVisualRange(pane, "visual-line", buf)
+    if (range) {
+      subRangeStart = range.start.line
+      subRangeEnd = range.end.line
+    }
+    pane.visualAnchor = null
+    subBody = cmd.slice(7)
+  } else if (cmd.startsWith("s/")) {
+    subBody = cmd.slice(2)
+  }
+  if (subBody.length > 0) {
+    const parts = subBody.split("/")
+    const pattern = parts[0] ?? ""
+    const replacement = parts[1] ?? ""
+    const flags = parts[2] ?? ""
+    pushUndo(buf, pane.cursor)
+    const res = substituteInBuffer(
+      buf,
+      subRangeStart,
+      subRangeEnd,
+      pattern,
+      replacement,
+      flags.includes("g"),
+      flags.includes("i"),
+    )
+    if (res.replacements === 0) {
+      buf.undoStack.pop()
+      setMessage(state, `Pattern not found: ${pattern}`, "warn")
+    } else {
+      setMessage(
+        state,
+        `${res.replacements} substitution${res.replacements > 1 ? "s" : ""} on ${res.linesChanged} line${res.linesChanged > 1 ? "s" : ""}`,
+        "success",
+      )
+    }
+    return
+  }
+
+  const spaceIdx = cmd.indexOf(" ")
+  const name = spaceIdx === -1 ? cmd : cmd.slice(0, spaceIdx)
+  const arg = spaceIdx === -1 ? "" : cmd.slice(spaceIdx + 1).trim()
+
+  switch (name) {
+    case "w":
+    case "write":
+      saveActiveBuffer(state, arg)
+      return
+    case "q":
+    case "quit":
+      closeActivePane(state, false)
+      return
+    case "q!":
+    case "quit!":
+      closeActivePane(state, true)
+      return
+    case "qa":
+    case "qall":
+      attemptQuit(state, false)
+      return
+    case "qa!":
+    case "qall!":
+      attemptQuit(state, true)
+      return
+    case "wq":
+    case "x":
+      if (saveActiveBuffer(state, arg)) {
+        closeActivePane(state, true)
+      }
+      return
+    case "wq!":
+      saveActiveBuffer(state, arg)
+      closeActivePane(state, true)
+      return
+    case "e":
+    case "edit":
+      if (!arg) {
+        if (buf.path) {
+          const res = readFileLines(buf.path)
+          if (!res.error) {
+            buf.lines = res.lines
+            buf.modified = false
+            pane.cursor = clampCursor(buf, pane.cursor, false)
+            setMessage(state, `Reloaded "${buf.name}"`, "info")
+          }
+        }
+      } else {
+        openFileIntoBuffer(state, arg, true)
+      }
+      return
+    case "enew": {
+      const scratch = createScratchBuffer(state)
+      switchPaneBuffer(state, pane, scratch.id)
+      state.showDashboard = false
+      return
+    }
+    case "vsp":
+    case "vsplit":
+      splitPane(state, "vertical", arg)
+      return
+    case "sp":
+    case "split":
+      splitPane(state, "horizontal", arg)
+      return
+    case "close":
+      closeActivePane(state, false)
+      return
+    case "bn":
+    case "bnext":
+      cycleBuffer(state, 1)
+      return
+    case "bp":
+    case "bprev":
+      cycleBuffer(state, -1)
+      return
+    case "bd":
+    case "bdelete":
+      deleteCurrentBuffer(state, false)
+      return
+    case "bd!":
+    case "bdelete!":
+      deleteCurrentBuffer(state, true)
+      return
+    case "ls":
+    case "buffers":
+      openOverlay(state, "buffers")
+      return
+    case "noh":
+    case "nohlsearch":
+      state.search.active = false
+      setMessage(state, "Search highlight cleared", "info")
+      return
+    case "Explorer":
+    case "Neotree":
+      toggleExplorer(state)
+      return
+    case "Telescope":
+    case "Files":
+      openOverlay(state, "files")
+      return
+    case "Grep":
+      openOverlay(state, "grep")
+      return
+    case "help":
+      openOverlay(state, "help")
+      return
+    case "colorscheme":
+    case "theme":
+      if (!arg) {
+        openOverlay(state, "theme")
+        return
+      }
+      if (arg === "tokyonight" || arg === "catppuccin" || arg === "gruvbox") {
+        state.options.theme = arg as ThemeName
+        setMessage(state, `Theme set to ${THEMES[arg].label}`, "success")
+      } else {
+        setMessage(state, `Unknown theme "${arg}" (tokyonight | catppuccin | gruvbox)`, "error")
+      }
+      return
+    case "set":
+      handleSetOption(state, arg)
+      return
+    default:
+      setMessage(state, `E492: Not an editor command: ${cmd}`, "error")
+  }
+}
+
+function handleSetOption(state: EditorState, arg: string): void {
+  if (arg === "number" || arg === "nu") {
+    state.options.number = true
+  } else if (arg === "nonumber" || arg === "nonu") {
+    state.options.number = false
+  } else if (arg === "relativenumber" || arg === "rnu") {
+    state.options.relativenumber = true
+  } else if (arg === "norelativenumber" || arg === "nornu") {
+    state.options.relativenumber = false
+  } else if (arg === "cursorline" || arg === "cul") {
+    state.options.cursorline = true
+  } else if (arg === "nocursorline" || arg === "nocul") {
+    state.options.cursorline = false
+  } else if (arg === "wrap") {
+    state.options.wrap = true
+  } else if (arg === "nowrap") {
+    state.options.wrap = false
+  } else if (arg.startsWith("tabstop=") || arg.startsWith("ts=")) {
+    const val = Number.parseInt(arg.slice(arg.indexOf("=") + 1), 10)
+    if (val >= 1 && val <= 8) {
+      state.options.tabstop = val
+    }
+  } else {
+    setMessage(state, `E518: Unknown option: ${arg}`, "error")
+    return
+  }
+  setMessage(state, `set ${arg}`, "info")
+}
+
+// ---------- Search Mode (/ and ?) ----------
+
+function enterSearchMode(state: EditorState, direction: 1 | -1): void {
+  clearPending(state)
+  state.mode = "search"
+  state.searchDirection = direction
+  state.searchInput = ""
+}
+
+function handleSearchKey(state: EditorState, key: Key): boolean {
+  const buf = getActiveBuffer(state)
+  if (key.name === "escape") {
+    state.mode = "normal"
+    state.searchInput = ""
+    return true
+  }
+  if (key.name === "enter" || key.name === "newline") {
+    state.mode = "normal"
+    if (state.searchInput.length > 0) {
+      state.search.pattern = state.searchInput
+      state.search.direction = state.searchDirection
+      state.search.active = true
+      jumpToSearchMatch(state, state.searchDirection, true)
+    }
+    state.searchInput = ""
+    return true
+  }
+  if (key.name === "backspace") {
+    if (state.searchInput.length > 0) {
+      state.searchInput = state.searchInput.slice(0, -1)
+      state.search.pattern = state.searchInput
+      state.search.active = state.searchInput.length > 0
+      recomputeSearchMatches(state, buf)
+    } else {
+      state.mode = "normal"
+    }
+    return true
+  }
+  if (key.name === "char" && !key.ctrl && !key.alt) {
+    state.searchInput += key.text
+    state.search.pattern = state.searchInput
+    state.search.direction = state.searchDirection
+    state.search.active = true
+    recomputeSearchMatches(state, buf)
+    return true
+  }
+  return false
+}
+
+// ---------- Explorer (Neo-tree) ----------
+
+export function toggleExplorer(state: EditorState): void {
+  state.explorerOpen = !state.explorerOpen
+  if (state.explorerOpen) {
+    refreshExplorer(state)
+    state.focus = "explorer"
+  } else {
+    state.focus = "editor"
+  }
+}
+
+function handleExplorerKey(state: EditorState, key: Key): boolean {
+  if (state.explorerCreating) {
+    if (key.name === "escape") {
+      state.explorerCreating = false
+      state.explorerCreateInput = ""
+      return true
+    }
+    if (key.name === "enter" || key.name === "newline") {
+      const name = state.explorerCreateInput.trim()
+      state.explorerCreating = false
+      state.explorerCreateInput = ""
+      if (name.length > 0) {
+        const target = join(state.cwd, name)
+        writeFileLines(target, [""])
+        refreshExplorer(state)
+        openFileIntoBuffer(state, target, true)
+        state.focus = "editor"
+      }
+      return true
+    }
+    if (key.name === "backspace") {
+      state.explorerCreateInput = state.explorerCreateInput.slice(0, -1)
+      return true
+    }
+    if (key.name === "char" && !key.ctrl && !key.alt) {
+      state.explorerCreateInput += key.text
+      return true
+    }
+    return true
+  }
+
+  if (key.ctrl && key.base === "w") {
+    state.focus = "editor"
+    return true
+  }
+  if (key.ctrl && key.base === "l") {
+    state.focus = "editor"
+    return true
+  }
+  if (key.ctrl && key.base === "n") {
+    toggleExplorer(state)
+    return true
+  }
+  if (key.name === "escape") {
+    state.focus = "editor"
+    return true
+  }
+
+  const entries = state.explorerEntries
+  if (key.name === "down" || (key.name === "char" && key.text === "j")) {
+    if (state.explorerSelected + 1 < entries.length) state.explorerSelected++
+    return true
+  }
+  if (key.name === "up" || (key.name === "char" && key.text === "k")) {
+    if (state.explorerSelected > 0) state.explorerSelected--
+    return true
+  }
+
+  const current = entries[state.explorerSelected]
+
+  if (key.name === "enter" || key.name === "right" || (key.name === "char" && (key.text === "l" || key.text === " "))) {
+    if (!current) return true
+    if (current.isDir) {
+      if (state.explorerExpanded.has(current.path)) {
+        state.explorerExpanded.delete(current.path)
+      } else {
+        state.explorerExpanded.add(current.path)
+      }
+      refreshExplorer(state)
+    } else {
+      openFileIntoBuffer(state, current.path, true)
+      state.focus = "editor"
+    }
+    return true
+  }
+
+  if (key.name === "left" || (key.name === "char" && key.text === "h")) {
+    if (current && current.isDir && current.expanded) {
+      state.explorerExpanded.delete(current.path)
+      refreshExplorer(state)
+    }
+    return true
+  }
+
+  if (key.name === "char") {
+    switch (key.text) {
+      case "q":
+        toggleExplorer(state)
+        return true
+      case "r":
+        refreshExplorer(state)
+        setMessage(state, "Explorer refreshed", "info")
+        return true
+      case "a":
+        state.explorerCreating = true
+        state.explorerCreateInput = ""
+        return true
+      case "v":
+        if (current && !current.isDir) {
+          splitPane(state, "vertical", current.path)
+          state.focus = "editor"
+        }
+        return true
+      case "s":
+        if (current && !current.isDir) {
+          splitPane(state, "horizontal", current.path)
+          state.focus = "editor"
+        }
+        return true
+      case ":":
+        state.focus = "editor"
+        enterCommandMode(state, "")
+        return true
+    }
+  }
+  return false
+}
+
+// ---------- Overlays (Telescope / Grep / Buffers / Theme / Help) ----------
+
+function handleOverlayKey(state: EditorState, key: Key): boolean {
+  const ov = state.overlay
+
+  if (key.name === "escape" || (ov.kind === "help" && key.name === "char" && (key.text === "q" || key.text === "?"))) {
+    closeOverlay(state)
+    return true
+  }
+
+  if (ov.kind === "help") {
+    if (key.name === "down" || (key.name === "char" && key.text === "j")) {
+      ov.scroll++
+      return true
+    }
+    if (key.name === "up" || (key.name === "char" && key.text === "k")) {
+      ov.scroll = Math.max(0, ov.scroll - 1)
+      return true
+    }
+    return true
+  }
+
+  if (
+    key.name === "down" ||
+    (key.ctrl && (key.base === "j" || key.base === "n"))
+  ) {
+    if (ov.selected + 1 < ov.items.length) {
+      ov.selected++
+      updateOverlayPreview(state)
+    }
+    return true
+  }
+
+  if (
+    key.name === "up" ||
+    (key.ctrl && (key.base === "k" || key.base === "p"))
+  ) {
+    if (ov.selected > 0) {
+      ov.selected--
+      updateOverlayPreview(state)
+    }
+    return true
+  }
+
+  if (key.name === "enter" || key.name === "newline") {
+    const item = ov.items[ov.selected]
+    const kind = ov.kind
+    closeOverlay(state)
+    if (!item) return true
+
+    if (kind === "theme" && item.themeName) {
+      state.options.theme = item.themeName
+      setMessage(state, `Theme: ${THEMES[item.themeName].label}`, "success")
+      return true
+    }
+    if (kind === "buffers" && item.bufferId !== undefined) {
+      switchPaneBuffer(state, getActivePane(state), item.bufferId)
+      state.showDashboard = false
+      state.focus = "editor"
+      return true
+    }
+    if (item.path) {
+      openFileIntoBuffer(state, item.path, true)
+      state.focus = "editor"
+      if (item.line !== undefined) {
+        const pane = getActivePane(state)
+        const buf = getActiveBuffer(state)
+        pane.cursor = clampCursor(buf, { line: item.line, col: 0 }, false)
+        pane.desiredCol = 0
+        const vp = getViewportSizeForPane(state, pane.id)
+        pane.scrollTop = Math.max(0, item.line - Math.floor(vp.rows / 3))
+      }
+    }
+    return true
+  }
+
+  if (key.name === "backspace") {
+    if (ov.query.length > 0) {
+      ov.query = ov.query.slice(0, -1)
+      ov.selected = 0
+      ov.scroll = 0
+      updateOverlayItems(state)
+    }
+    return true
+  }
+
+  if (key.ctrl && key.base === "u") {
+    ov.query = ""
+    ov.selected = 0
+    ov.scroll = 0
+    updateOverlayItems(state)
+    return true
+  }
+
+  if (key.name === "char" && !key.ctrl && !key.alt && key.text.length > 0) {
+    ov.query += key.text
+    ov.selected = 0
+    ov.scroll = 0
+    updateOverlayItems(state)
+    return true
+  }
+
+  return true
+}
+
+// ---------- Mouse ----------
+
+function handleMouseEvent(state: EditorState, key: Key): boolean {
+  const m = key.mouse
+  if (!m) return false
+
+  if (m.action === "scroll-up" || m.action === "scroll-down") {
+    const delta = m.action === "scroll-down" ? 3 : -3
+    if (state.overlay.kind !== "none") {
+      if (state.overlay.kind === "help") {
+        state.overlay.scroll = Math.max(0, state.overlay.scroll + delta)
+      } else {
+        state.overlay.selected = clamp(state.overlay.selected + (delta > 0 ? 1 : -1), 0, Math.max(0, state.overlay.items.length - 1))
+        updateOverlayPreview(state)
+      }
+      return true
+    }
+    const pane = getActivePane(state)
+    const buf = getActiveBuffer(state)
+    pane.scrollTop = clamp(pane.scrollTop + delta, 0, Math.max(0, buf.lines.length - 1))
+    return true
+  }
+
+  if (m.action !== "press" || m.button !== "left") {
+    return false
+  }
+
+  // Click on bufferline tab
+  for (const hit of state.tabHitboxes) {
+    if (m.y === hit.y && m.x >= hit.x1 && m.x < hit.x2) {
+      switchPaneBuffer(state, getActivePane(state), hit.bufferId)
+      state.showDashboard = false
+      state.focus = "editor"
+      return true
+    }
+  }
+
+  // Click in explorer
+  if (state.explorerOpen && state.explorerRect) {
+    const r = state.explorerRect
+    if (m.x >= r.x && m.x < r.x + r.columns && m.y >= r.y && m.y < r.y + r.rows) {
+      state.focus = "explorer"
+      const idx = state.explorerScroll + (m.y - r.y - 1)
+      if (idx >= 0 && idx < state.explorerEntries.length) {
+        state.explorerSelected = idx
+        const entry = state.explorerEntries[idx]
+        if (entry.isDir) {
+          if (state.explorerExpanded.has(entry.path)) state.explorerExpanded.delete(entry.path)
+          else state.explorerExpanded.add(entry.path)
+          refreshExplorer(state)
+        } else {
+          openFileIntoBuffer(state, entry.path, true)
+          state.focus = "editor"
+        }
+      }
+      return true
+    }
+  }
+
+  // Click in editor pane
+  for (const [paneId, rect] of state.paneRects.entries()) {
+    if (m.x >= rect.x && m.x < rect.x + rect.columns && m.y >= rect.y && m.y < rect.y + rect.rows) {
+      state.activePaneId = paneId
+      state.focus = "editor"
+      state.showDashboard = false
+      const pane = getActivePane(state)
+      const buf = getActiveBuffer(state)
+      const clickedLine = clamp(pane.scrollTop + (m.y - rect.y), 0, buf.lines.length - 1)
+      const clickedCol = Math.max(0, m.x - rect.x - rect.gutterWidth + pane.scrollLeft)
+      pane.cursor = clampCursor(buf, { line: clickedLine, col: clickedCol }, state.mode === "insert")
+      pane.desiredCol = pane.cursor.col
+      return true
+    }
+  }
+
+  return false
+}
