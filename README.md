@@ -77,3 +77,7 @@ npm run build
 1. `package.json`, `package-lock.json`, `src/version.ts`의 버전을 올리고 `CHANGELOG.md`를 갱신합니다.
 2. `npm test && npm run check`
 3. `npm run package` → `dist/`에 압축 파일과 SHA-256 체크섬이 생깁니다. 현재 컴퓨터의 플랫폼용으로만 빌드합니다.
+
+## 라이선스
+
+[MIT](LICENSE). 배포용 바이너리에 함께 링크되는 `tui`와 `scriptc` 런타임 등은 각자의 라이선스를 따르며, 전문은 압축 파일의 `licenses/`에 있습니다.
