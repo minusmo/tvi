@@ -75,7 +75,7 @@ const HELP_LINES = [
   "  <Space>v   /  <Space>s   Vertical / Horizontal split",
   "  <Space>w   /  Ctrl-s     Save current file",
   "  <Space>bd  /  Tab        Close buffer / Cycle buffers",
-  "  <Space>th                Switch theme (Tokyo Night/Catppuccin/Gruvbox)",
+  "  <Space>th                Switch theme (Monochrome/Tokyo Night/Catppuccin/Gruvbox)",
   "  Ctrl-w + h/j/k/l/v/s/c   Window navigation, split, close",
   "",
   "=== EX COMMANDS ===",
@@ -86,7 +86,7 @@ const HELP_LINES = [
   "  :vsp [file]  :sp [file]          Vertical / Horizontal split",
   "  :%s/old/new/g   :s/old/new/gi    Search & Replace",
   "  :set number | relativenumber | cursorline | tabstop=N",
-  "  :theme tokyonight | catppuccin | gruvbox",
+  "  :theme monochrome | tokyonight | catppuccin | gruvbox",
   "  :<N>  :noh  :Explorer  :Telescope  :Grep  :help",
 ]
 
@@ -532,6 +532,8 @@ function renderEditorPane(
       paint(frame, { x: codeRect.x, y, columns: codeRect.columns, rows: 1 }, style(theme.fg, baseBg))
     }
 
+    const isMonochrome = theme.name === "monochrome"
+
     // Gutter line number
     if (gutterWidth > 0) {
       let numVal = lineIdx + 1
@@ -539,7 +541,13 @@ function renderEditorPane(
         numVal = Math.abs(lineIdx - pane.cursor.line)
       }
       const numStr = String(numVal).padStart(digits, " ")
-      const gutterFg = isCursorLine ? theme.accent : theme.fgMuted
+      const gutterFg = isCursorLine
+        ? isMonochrome
+          ? theme.borderActive
+          : theme.accent
+        : isMonochrome
+          ? theme.fgDim
+          : theme.fgMuted
       write(
         frame.cells,
         codeRect.x,
@@ -559,7 +567,9 @@ function renderEditorPane(
     let drawnTo = 0
     for (const tok of tokens) {
       const fg = tokenColor(tok.kind, theme)
-      const isItalic = tok.kind === "comment"
+      const isItalic =
+        tok.kind === "comment" ||
+        (isMonochrome && (tok.kind === "string" || tok.kind === "type" || tok.kind === "constant"))
       // A character can run past the end of its token, so the next token starts after it.
       for (let ci = Math.max(tok.start, drawnTo); ci < tok.end; ci = drawnTo) {
         drawnTo = charEnd(line, ci)
@@ -580,7 +590,10 @@ function renderEditorPane(
 
         let cellBg = baseBg
         let cellFg = fg
-        let cellBold = tok.kind === "keyword"
+        let cellBold =
+          tok.kind === "keyword" ||
+          (isMonochrome && (tok.kind === "function" || tok.kind === "constant"))
+        let cellUnderline = false
 
         // Matching bracket highlight
         if (
@@ -588,8 +601,13 @@ function renderEditorPane(
           ((lineIdx === pane.cursor.line && ci === pane.cursor.col) ||
             (lineIdx === bracketMatch.line && ci === bracketMatch.col))
         ) {
-          cellBg = theme.bgSearch
-          cellBold = true
+          if (isMonochrome) {
+            cellBold = true
+            cellUnderline = true
+          } else {
+            cellBg = theme.bgSearch
+            cellBold = true
+          }
         }
 
         // Search match highlight
@@ -597,8 +615,8 @@ function renderEditorPane(
           for (const sm of lineMatches) {
             if (ci >= sm.start && ci < sm.end) {
               cellBg = sm.current ? theme.bgSearchCurrent : theme.bgSearch
-              cellFg = sm.current ? theme.modeTextFg : theme.fg
-              cellBold = sm.current
+              cellFg = sm.current ? theme.modeTextFg : theme.searchFg
+              cellBold = sm.current || isMonochrome
               break
             }
           }
@@ -612,7 +630,9 @@ function renderEditorPane(
           }
         }
 
-        const stId = frame.styles.style(style(cellFg, cellBg, { bold: cellBold, italic: isItalic }))
+        const stId = frame.styles.style(
+          style(cellFg, cellBg, { bold: cellBold, italic: isItalic, underline: cellUnderline }),
+        )
         write(frame.cells, textX + relX, y, charDisplay, stId, rightEdge)
         screenCol += charW
       }

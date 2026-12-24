@@ -9,10 +9,10 @@ const USAGE = `tui-nvim - Neovim rebuilt with Vercel Labs tui
 Usage: tui-nvim [options] [files...]
 
 Options:
-  --theme <tokyonight|catppuccin|gruvbox>   Set initial colorscheme
-  -v, --version                             Show version
-  -h, --help                                Show this help
-  --                                        Treat everything after this as a file
+  --theme <monochrome|tokyonight|catppuccin|gruvbox>   Set initial colorscheme
+  -v, --version                                        Show version
+  -h, --help                                           Show this help
+  --                                                   Treat everything after this as a file
 `
 
 interface Args {
@@ -37,10 +37,10 @@ function parseArgs(argv: string[]): Args {
       args.showVersion = true
     } else if (arg === "--theme") {
       const name = argv[++i] ?? ""
-      if (name === "tokyonight" || name === "catppuccin" || name === "gruvbox") {
+      if (name === "monochrome" || name === "tokyonight" || name === "catppuccin" || name === "gruvbox") {
         args.theme = name
       } else {
-        args.error = `unknown theme "${name}" (tokyonight, catppuccin, or gruvbox)`
+        args.error = `unknown theme "${name}" (monochrome, tokyonight, catppuccin, or gruvbox)`
       }
     } else if (arg.startsWith("-") && arg !== "-") {
       args.error = `unknown option "${arg}"`

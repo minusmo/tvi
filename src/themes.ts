@@ -1,6 +1,52 @@
 import type { ThemeName, ThemePalette } from "./types.ts"
 
 export const THEMES: Record<ThemeName, ThemePalette> = {
+  monochrome: {
+    name: "monochrome",
+    label: "Monochrome",
+    // Pure monochrome from minusmo/nvim_new colors/monochrome.lua:
+    // off-white paper (#f9f9f9 / #fafafa), black ink (#151515), 6 gray shades.
+    bg: "#f9f9f9",
+    bgAlt: "#f6f6f6",
+    bgPanel: "#e6e6e6",
+    bgFloat: "#f6f6f6",
+    bgHighlight: "#eeeeee",
+    bgVisual: "#d8d8d8",
+    bgSearch: "#3c3c3c",
+    bgSearchCurrent: "#111111",
+    searchFg: "#fafafa",
+    fg: "#151515",
+    fgMuted: "#787878",
+    fgDim: "#c0c0c0",
+    border: "#e0e0e0",
+    borderActive: "#3c3c3c",
+    accent: "#111111",
+    modeNormalBg: "#111111",
+    modeInsertBg: "#3c3c3c",
+    modeVisualBg: "#5a5a5a",
+    modeReplaceBg: "#1e1e1e",
+    modeCommandBg: "#404040",
+    modeTextFg: "#fafafa",
+    statusBg: "#eeeeee",
+    statusSecBg: "#e6e6e6",
+    tabActiveBg: "#f9f9f9",
+    tabInactiveBg: "#f6f6f6",
+    modified: "#3c3c3c",
+    error: "#111111",
+    warn: "#3c3c3c",
+    info: "#5a5a5a",
+    success: "#3c3c3c",
+    syntaxKeyword: "#111111",
+    syntaxString: "#5a5a5a",
+    syntaxNumber: "#3c3c3c",
+    syntaxComment: "#b0b0b0",
+    syntaxFunction: "#1e1e1e",
+    syntaxType: "#3c3c3c",
+    syntaxOperator: "#5a5a5a",
+    syntaxProperty: "#3c3c3c",
+    syntaxConstant: "#1e1e1e",
+    syntaxPunctuation: "#404040",
+  },
   tokyonight: {
     name: "tokyonight",
     label: "Tokyo Night",
@@ -12,6 +58,7 @@ export const THEMES: Record<ThemeName, ThemePalette> = {
     bgVisual: "#33467c",
     bgSearch: "#3d59a1",
     bgSearchCurrent: "#ff9e64",
+    searchFg: "#c0caf5",
     fg: "#c0caf5",
     fgMuted: "#565f89",
     fgDim: "#3b4261",
@@ -55,6 +102,7 @@ export const THEMES: Record<ThemeName, ThemePalette> = {
     bgVisual: "#45475a",
     bgSearch: "#585b70",
     bgSearchCurrent: "#fab387",
+    searchFg: "#cdd6f4",
     fg: "#cdd6f4",
     fgMuted: "#6c7086",
     fgDim: "#45475a",
@@ -98,6 +146,7 @@ export const THEMES: Record<ThemeName, ThemePalette> = {
     bgVisual: "#504945",
     bgSearch: "#665c54",
     bgSearchCurrent: "#fe8019",
+    searchFg: "#ebdbb2",
     fg: "#ebdbb2",
     fgMuted: "#928374",
     fgDim: "#665c54",
@@ -132,7 +181,7 @@ export const THEMES: Record<ThemeName, ThemePalette> = {
   },
 }
 
-export const THEME_LIST: ThemeName[] = ["tokyonight", "catppuccin", "gruvbox"]
+export const THEME_LIST: ThemeName[] = ["monochrome", "tokyonight", "catppuccin", "gruvbox"]
 
 export function getTheme(name: ThemeName): ThemePalette {
   return THEMES[name]

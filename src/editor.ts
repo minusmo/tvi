@@ -88,7 +88,7 @@ export function createEditorState(cwd: string, initialFiles: string[] = []): Edi
       relativenumber: true,
       cursorline: true,
       tabstop: 2,
-      theme: "tokyonight",
+      theme: "monochrome",
     },
     countBuf: "",
     opCount: 0,
@@ -2674,11 +2674,11 @@ export function executeExCommand(state: EditorState, rawCmd: string): void {
         openOverlay(state, "theme")
         return
       }
-      if (arg === "tokyonight" || arg === "catppuccin" || arg === "gruvbox") {
+      if (arg === "monochrome" || arg === "tokyonight" || arg === "catppuccin" || arg === "gruvbox") {
         state.options.theme = arg as ThemeName
         setMessage(state, `Theme set to ${THEMES[arg].label}`, "success")
       } else {
-        setMessage(state, `Unknown theme "${arg}" (tokyonight | catppuccin | gruvbox)`, "error")
+        setMessage(state, `Unknown theme "${arg}" (monochrome | tokyonight | catppuccin | gruvbox)`, "error")
       }
       return
     case "set":

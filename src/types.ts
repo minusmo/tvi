@@ -20,7 +20,7 @@ export type OverlayKind =
 
 export type FocusTarget = "editor" | "explorer"
 
-export type ThemeName = "tokyonight" | "catppuccin" | "gruvbox"
+export type ThemeName = "monochrome" | "tokyonight" | "catppuccin" | "gruvbox"
 
 export type SplitDirection = "vertical" | "horizontal"
 
@@ -126,6 +126,7 @@ export interface ThemePalette {
   bgVisual: `#${string}`
   bgSearch: `#${string}`
   bgSearchCurrent: `#${string}`
+  searchFg: `#${string}`
   fg: `#${string}`
   fgMuted: `#${string}`
   fgDim: `#${string}`

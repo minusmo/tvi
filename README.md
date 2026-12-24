@@ -17,7 +17,7 @@ Vercel Labs의 [`tui`](https://github.com/vercel-labs/tui)로 순수 TypeScript 
   - **Which-Key 팝업**: `<Space>` 입력 시 키바인딩 안내
   - **Lualine 상태바**: 모드 배지, 파일 경로, 검색 매치 수 `[i/N]`, 커서 위치 및 스크롤 비율
   - **분할 창**: `:vsp`, `:sp`, `Ctrl-w h/j/k/l/v/s/c`
-  - **구문 강조 & 테마**: TS/JS, Python, Rust, Go, Lua, C/C++, Shell, JSON, Markdown · `Tokyo Night` / `Catppuccin Mocha` / `Gruvbox Dark`
+  - **구문 강조 & 테마**: TS/JS, Python, Rust, Go, Lua, C/C++, Shell, JSON, Markdown · `Monochrome` (기본, `minusmo/nvim_new` 기반) / `Tokyo Night` / `Catppuccin Mocha` / `Gruvbox Dark`
 
 ## 설치 (알파)
 

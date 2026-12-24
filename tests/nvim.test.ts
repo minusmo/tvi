@@ -70,9 +70,11 @@ describe("tui-nvim Dashboard & Layout", () => {
     assert.ok(app.screen().join("\n").includes("[No Name]"))
   })
 
-  test("renders cleanly at 80x24 with syntax highlighting and line numbers", () => {
-    const { app } = startTestEditor(["sample.ts"], 80, 24)
+  test("renders cleanly at 80x24 with monochrome default theme, syntax highlighting and line numbers", () => {
+    const { state, app } = startTestEditor(["sample.ts"], 80, 24)
     const screen = app.screen().join("\n")
+    assert.equal(state.options.theme, "monochrome")
+    assert.ok(screen.includes("Monochrome"))
     assert.ok(screen.includes("sample.ts"))
     assert.ok(screen.includes("export function greet"))
     assert.ok(screen.includes("typescript"))
