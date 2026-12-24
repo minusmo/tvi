@@ -53,6 +53,8 @@ import { THEME_LIST, THEMES } from "./themes.ts"
 import type {
   BufferState,
   EditorState,
+  ExplorerSortBy,
+  ExplorerSortDir,
   OverlayItem,
   PaneState,
   Position,
@@ -123,6 +125,10 @@ export function createEditorState(cwd: string, initialFiles: string[] = []): Edi
     explorerEntries: [],
     explorerCreating: false,
     explorerCreateInput: "",
+    explorerSortBy: "name",
+    explorerSortDir: "asc",
+    explorerSortMenu: false,
+    explorerCountBuf: "",
     overlay: {
       kind: "none",
       query: "",
@@ -298,8 +304,21 @@ export function switchPaneBuffer(state: EditorState, pane: PaneState, bufferId: 
   }
 }
 
-export function refreshExplorer(state: EditorState): void {
-  state.explorerEntries = buildExplorerEntries(state.cwd, state.explorerExpanded)
+export function refreshExplorer(state: EditorState, preserveSelection = false): void {
+  const prevPath = preserveSelection ? state.explorerEntries[state.explorerSelected]?.path ?? null : null
+  state.explorerEntries = buildExplorerEntries(
+    state.cwd,
+    state.explorerExpanded,
+    state.explorerSortBy,
+    state.explorerSortDir,
+  )
+  if (prevPath) {
+    const nextIdx = state.explorerEntries.findIndex((e) => e.path === prevPath)
+    if (nextIdx !== -1) {
+      state.explorerSelected = nextIdx
+      return
+    }
+  }
   if (state.explorerSelected >= state.explorerEntries.length) {
     state.explorerSelected = Math.max(0, state.explorerEntries.length - 1)
   }
@@ -2765,8 +2784,30 @@ function handleSearchKey(state: EditorState, key: Key): boolean {
 
 // ---------- Explorer (Neo-tree) ----------
 
+const EXPLORER_SORT_CYCLE: ExplorerSortBy[] = ["name", "type", "modified", "size"]
+
+function setExplorerSort(state: EditorState, by: ExplorerSortBy, defaultDir: ExplorerSortDir): void {
+  if (state.explorerSortBy === by) {
+    state.explorerSortDir = state.explorerSortDir === "asc" ? "desc" : "asc"
+  } else {
+    state.explorerSortBy = by
+    state.explorerSortDir = defaultDir
+  }
+  refreshExplorer(state, true)
+  const arrow = state.explorerSortDir === "asc" ? "↑" : "↓"
+  setMessage(state, `Explorer sort: ${state.explorerSortBy} ${arrow}`, "info")
+}
+
+function consumeExplorerCount(state: EditorState, fallback = 1): number {
+  const n = state.explorerCountBuf.length > 0 ? Number.parseInt(state.explorerCountBuf, 10) : fallback
+  state.explorerCountBuf = ""
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 9999) : fallback
+}
+
 export function toggleExplorer(state: EditorState): void {
   state.explorerOpen = !state.explorerOpen
+  state.explorerSortMenu = false
+  state.explorerCountBuf = ""
   if (state.explorerOpen) {
     refreshExplorer(state)
     state.focus = "explorer"
@@ -2813,11 +2854,52 @@ function handleExplorerKey(state: EditorState, key: Key): boolean {
     return true
   }
 
+  // Sort menu triggered by 'o' (Neo-tree order-by style)
+  if (state.explorerSortMenu) {
+    state.explorerSortMenu = false
+    state.explorerCountBuf = ""
+    if (key.name === "escape" || key.name !== "char") {
+      return true
+    }
+    switch (key.text) {
+      case "n":
+        setExplorerSort(state, "name", "asc")
+        return true
+      case "t":
+        setExplorerSort(state, "type", "asc")
+        return true
+      case "m":
+        setExplorerSort(state, "modified", "desc")
+        return true
+      case "s":
+        setExplorerSort(state, "size", "desc")
+        return true
+      case "r": {
+        state.explorerSortDir = state.explorerSortDir === "asc" ? "desc" : "asc"
+        refreshExplorer(state, true)
+        const arrow = state.explorerSortDir === "asc" ? "↑" : "↓"
+        setMessage(state, `Explorer sort: ${state.explorerSortBy} ${arrow}`, "info")
+        return true
+      }
+      case "o": {
+        const idx = EXPLORER_SORT_CYCLE.indexOf(state.explorerSortBy)
+        const next = EXPLORER_SORT_CYCLE[(idx + 1) % EXPLORER_SORT_CYCLE.length]
+        const defaultDir: ExplorerSortDir = next === "modified" || next === "size" ? "desc" : "asc"
+        setExplorerSort(state, next, defaultDir)
+        return true
+      }
+      default:
+        return true
+    }
+  }
+
   if (key.ctrl && key.base === "w") {
+    state.explorerCountBuf = ""
     state.focus = "editor"
     return true
   }
   if (key.ctrl && key.base === "l") {
+    state.explorerCountBuf = ""
     state.focus = "editor"
     return true
   }
@@ -2826,23 +2908,66 @@ function handleExplorerKey(state: EditorState, key: Key): boolean {
     return true
   }
   if (key.name === "escape") {
+    if (state.explorerCountBuf.length > 0) {
+      state.explorerCountBuf = ""
+      return true
+    }
     state.focus = "editor"
     return true
   }
 
   const entries = state.explorerEntries
+  const lastIdx = Math.max(0, entries.length - 1)
+
+  if (key.ctrl && (key.base === "d" || key.base === "u")) {
+    state.explorerCountBuf = ""
+    const rows = state.explorerRect ? Math.max(2, state.explorerRect.rows - 1) : 16
+    const step = Math.max(1, Math.floor(rows / 2))
+    state.explorerSelected = clamp(
+      state.explorerSelected + (key.base === "d" ? step : -step),
+      0,
+      lastIdx,
+    )
+    return true
+  }
+
+  // Numeric count prefix (e.g. 5j, 3k, 4G)
+  if (key.name === "char" && !key.ctrl && !key.alt) {
+    if (key.text >= "1" && key.text <= "9") {
+      state.explorerCountBuf += key.text
+      return true
+    }
+    if (key.text === "0" && state.explorerCountBuf.length > 0) {
+      state.explorerCountBuf += "0"
+      return true
+    }
+  }
+
   if (key.name === "down" || (key.name === "char" && key.text === "j")) {
-    if (state.explorerSelected + 1 < entries.length) state.explorerSelected++
+    const step = consumeExplorerCount(state, 1)
+    state.explorerSelected = clamp(state.explorerSelected + step, 0, lastIdx)
     return true
   }
   if (key.name === "up" || (key.name === "char" && key.text === "k")) {
-    if (state.explorerSelected > 0) state.explorerSelected--
+    const step = consumeExplorerCount(state, 1)
+    state.explorerSelected = clamp(state.explorerSelected - step, 0, lastIdx)
+    return true
+  }
+  if (key.name === "home") {
+    state.explorerCountBuf = ""
+    state.explorerSelected = 0
+    return true
+  }
+  if (key.name === "end") {
+    state.explorerCountBuf = ""
+    state.explorerSelected = lastIdx
     return true
   }
 
   const current = entries[state.explorerSelected]
 
   if (key.name === "enter" || key.name === "right" || (key.name === "char" && (key.text === "l" || key.text === " "))) {
+    state.explorerCountBuf = ""
     if (!current) return true
     if (current.isDir) {
       if (state.explorerExpanded.has(current.path)) {
@@ -2850,7 +2975,7 @@ function handleExplorerKey(state: EditorState, key: Key): boolean {
       } else {
         state.explorerExpanded.add(current.path)
       }
-      refreshExplorer(state)
+      refreshExplorer(state, true)
     } else {
       openFileIntoBuffer(state, current.path, true)
       state.focus = "editor"
@@ -2859,39 +2984,69 @@ function handleExplorerKey(state: EditorState, key: Key): boolean {
   }
 
   if (key.name === "left" || (key.name === "char" && key.text === "h")) {
+    state.explorerCountBuf = ""
     if (current && current.isDir && current.expanded) {
       state.explorerExpanded.delete(current.path)
-      refreshExplorer(state)
+      refreshExplorer(state, true)
     }
     return true
   }
 
   if (key.name === "char") {
     switch (key.text) {
+      case "g": {
+        const hadCount = state.explorerCountBuf.length > 0
+        const target = hadCount ? clamp(consumeExplorerCount(state, 1) - 1, 0, lastIdx) : 0
+        state.explorerSelected = target
+        return true
+      }
+      case "G": {
+        const hadCount = state.explorerCountBuf.length > 0
+        const target = hadCount ? clamp(consumeExplorerCount(state, 1) - 1, 0, lastIdx) : lastIdx
+        state.explorerSelected = target
+        return true
+      }
+      case "o":
+        state.explorerCountBuf = ""
+        state.explorerSortMenu = true
+        return true
+      case "O": {
+        state.explorerCountBuf = ""
+        state.explorerSortDir = state.explorerSortDir === "asc" ? "desc" : "asc"
+        refreshExplorer(state, true)
+        const arrow = state.explorerSortDir === "asc" ? "↑" : "↓"
+        setMessage(state, `Explorer sort: ${state.explorerSortBy} ${arrow}`, "info")
+        return true
+      }
       case "q":
         toggleExplorer(state)
         return true
       case "r":
-        refreshExplorer(state)
+        state.explorerCountBuf = ""
+        refreshExplorer(state, true)
         setMessage(state, "Explorer refreshed", "info")
         return true
       case "a":
+        state.explorerCountBuf = ""
         state.explorerCreating = true
         state.explorerCreateInput = ""
         return true
       case "v":
+        state.explorerCountBuf = ""
         if (current && !current.isDir) {
           splitPane(state, "vertical", current.path)
           state.focus = "editor"
         }
         return true
       case "s":
+        state.explorerCountBuf = ""
         if (current && !current.isDir) {
           splitPane(state, "horizontal", current.path)
           state.focus = "editor"
         }
         return true
       case ":":
+        state.explorerCountBuf = ""
         state.focus = "editor"
         enterCommandMode(state, "")
         return true

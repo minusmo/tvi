@@ -88,6 +88,12 @@ const HELP_LINES = [
   "  :set number | relativenumber | cursorline | tabstop=N",
   "  :theme monochrome | tokyonight | catppuccin | gruvbox",
   "  :<N>  :noh  :Explorer  :Telescope  :Grep  :help",
+  "",
+  "=== FILE EXPLORER (<Space>e) ===",
+  "  j / k / g / G / <N>G     Navigate list (counts & top/bottom)",
+  "  Enter / l / h            Open file or expand / collapse folder",
+  "  o + n/t/m/s/r/o  |  O    Sort (name/type/mod/size/rev/cycle) | Reverse",
+  "  a / v / s / r / q        New file / VSplit / Split / Refresh / Close",
 ]
 
 export function renderEditor(frame: Frame, state: EditorState): void {
@@ -206,24 +212,47 @@ function renderBufferline(frame: Frame, rect: Rect, state: EditorState, theme: T
 
 // ---------- Neo-tree File Explorer ----------
 
+function explorerSortTag(state: EditorState): string {
+  const shortName =
+    state.explorerSortBy === "modified"
+      ? "mod"
+      : state.explorerSortBy
+  const arrow = state.explorerSortDir === "asc" ? "↑" : "↓"
+  return ` ${shortName}${arrow} `
+}
+
 function renderExplorer(frame: Frame, rect: Rect, state: EditorState, theme: ThemePalette): void {
   state.explorerRect = { x: rect.x, y: rect.y, columns: rect.columns, rows: rect.rows }
   paint(frame, rect, style(theme.fg, theme.bgAlt))
 
   const isFocused = state.focus === "explorer"
   const headerBg = isFocused ? theme.bgHighlight : theme.bgPanel
+  const sortTag = explorerSortTag(state)
+  const sortTagW = widthOf(sortTag)
+  const titleAvail = Math.max(0, rect.columns - (rect.columns > sortTagW + 10 ? sortTagW : 0))
   const headerTitle = ` EXPLORER · ${basename(state.cwd)}`
   paint(frame, { x: rect.x, y: rect.y, columns: rect.columns, rows: 1 }, style(theme.accent, headerBg, { bold: true }))
   write(
     frame.cells,
     rect.x,
     rect.y,
-    truncate(headerTitle, rect.columns),
+    truncate(headerTitle, titleAvail),
     frame.styles.style(style(isFocused ? theme.accent : theme.fgMuted, headerBg, { bold: true })),
-    rect.x + rect.columns,
+    rect.x + titleAvail,
   )
+  if (rect.columns > sortTagW + 10) {
+    write(
+      frame.cells,
+      rect.x + rect.columns - sortTagW,
+      rect.y,
+      sortTag,
+      frame.styles.style(style(theme.fgMuted, headerBg)),
+      rect.x + rect.columns,
+    )
+  }
 
-  const listRows = Math.max(0, rect.rows - (state.explorerCreating ? 2 : 1))
+  const hasFooter = state.explorerCreating || state.explorerSortMenu
+  const listRows = Math.max(0, rect.rows - (hasFooter ? 2 : 1))
   if (state.explorerSelected < state.explorerScroll) {
     state.explorerScroll = state.explorerSelected
   } else if (state.explorerSelected >= state.explorerScroll + listRows && listRows > 0) {
@@ -307,6 +336,18 @@ function renderExplorer(frame: Frame, rect: Rect, state: EditorState, theme: The
       y: py,
       shape: "bar",
     }
+  } else if (state.explorerSortMenu && rect.rows >= 2) {
+    const py = rect.y + rect.rows - 1
+    paint(frame, { x: rect.x, y: py, columns: rect.columns, rows: 1 }, style(theme.fg, theme.bgPanel))
+    const prompt = " Sort: n/t/m/s · r rev · o"
+    write(
+      frame.cells,
+      rect.x,
+      py,
+      truncate(prompt, rect.columns),
+      frame.styles.style(style(theme.accent, theme.bgPanel, { bold: true })),
+      rect.x + rect.columns,
+    )
   }
 }
 

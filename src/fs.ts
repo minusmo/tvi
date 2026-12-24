@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, extname, join, relative, resolve } from "node:path"
-import type { ExplorerEntry, GrepMatch } from "./types.ts"
+import type { ExplorerEntry, ExplorerSortBy, ExplorerSortDir, GrepMatch } from "./types.ts"
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -217,7 +217,53 @@ export function resolveUserPath(cwd: string, input: string): string {
   return resolve(cwd, input)
 }
 
-export function buildExplorerEntries(rootDir: string, expanded: Set<string>, maxDepth = 6): ExplorerEntry[] {
+interface RawExplorerItem {
+  name: string
+  full: string
+  ext: string
+  size: number
+  mtimeMs: number
+}
+
+function compareText(a: string, b: string): number {
+  const al = a.toLowerCase()
+  const bl = b.toLowerCase()
+  if (al < bl) return -1
+  if (al > bl) return 1
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
+}
+
+function compareExplorerItems(
+  a: RawExplorerItem,
+  b: RawExplorerItem,
+  sortBy: ExplorerSortBy,
+  sortDir: ExplorerSortDir,
+): number {
+  let diff = 0
+  if (sortBy === "type") {
+    diff = compareText(a.ext, b.ext)
+  } else if (sortBy === "modified") {
+    diff = a.mtimeMs - b.mtimeMs
+  } else if (sortBy === "size") {
+    diff = a.size - b.size
+  } else {
+    diff = compareText(a.name, b.name)
+  }
+  if (diff !== 0) {
+    return sortDir === "asc" ? diff : -diff
+  }
+  return compareText(a.name, b.name)
+}
+
+export function buildExplorerEntries(
+  rootDir: string,
+  expanded: Set<string>,
+  sortBy: ExplorerSortBy = "name",
+  sortDir: ExplorerSortDir = "asc",
+  maxDepth = 6,
+): ExplorerEntry[] {
   const entries: ExplorerEntry[] = []
   const visit = (dir: string, depth: number) => {
     if (depth > maxDepth) {
@@ -229,26 +275,38 @@ export function buildExplorerEntries(rootDir: string, expanded: Set<string>, max
     } catch {
       return
     }
-    const dirs: { name: string; full: string }[] = []
-    const files: { name: string; full: string }[] = []
+    const dirs: RawExplorerItem[] = []
+    const files: RawExplorerItem[] = []
     for (const name of names) {
       if (name === "." || name === "..") continue
       if (IGNORED_DIRS.has(name)) continue
       const full = join(dir, name)
       let isDir = false
+      let size = 0
+      let mtimeMs = 0
       try {
-        isDir = statSync(full).isDirectory()
+        const st = statSync(full)
+        isDir = st.isDirectory()
+        size = st.size
+        mtimeMs = st.mtimeMs
       } catch {
         continue
       }
+      const item: RawExplorerItem = {
+        name,
+        full,
+        ext: isDir ? "" : extname(name).toLowerCase(),
+        size,
+        mtimeMs,
+      }
       if (isDir) {
-        dirs.push({ name, full })
+        dirs.push(item)
       } else {
-        files.push({ name, full })
+        files.push(item)
       }
     }
-    dirs.sort((a, b) => a.name.localeCompare(b.name))
-    files.sort((a, b) => a.name.localeCompare(b.name))
+    dirs.sort((a, b) => compareExplorerItems(a, b, sortBy, sortDir))
+    files.sort((a, b) => compareExplorerItems(a, b, sortBy, sortDir))
 
     for (const d of dirs) {
       const isExpanded = expanded.has(d.full)
@@ -258,6 +316,8 @@ export function buildExplorerEntries(rootDir: string, expanded: Set<string>, max
         isDir: true,
         depth,
         expanded: isExpanded,
+        size: d.size,
+        mtimeMs: d.mtimeMs,
       })
       if (isExpanded) {
         visit(d.full, depth + 1)
@@ -270,6 +330,8 @@ export function buildExplorerEntries(rootDir: string, expanded: Set<string>, max
         isDir: false,
         depth,
         expanded: false,
+        size: f.size,
+        mtimeMs: f.mtimeMs,
       })
     }
   }

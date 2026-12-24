@@ -73,12 +73,17 @@ export interface SplitLayout {
   ratio: number
 }
 
+export type ExplorerSortBy = "name" | "type" | "modified" | "size"
+export type ExplorerSortDir = "asc" | "desc"
+
 export interface ExplorerEntry {
   path: string
   name: string
   isDir: boolean
   depth: number
   expanded: boolean
+  size: number
+  mtimeMs: number
 }
 
 export interface GrepMatch {
@@ -253,6 +258,10 @@ export interface EditorState {
   explorerEntries: ExplorerEntry[]
   explorerCreating: boolean
   explorerCreateInput: string
+  explorerSortBy: ExplorerSortBy
+  explorerSortDir: ExplorerSortDir
+  explorerSortMenu: boolean
+  explorerCountBuf: string
   // Overlays (Telescope, Grep, Buffers, Theme, Help)
   overlay: OverlayState
   projectFiles: string[]

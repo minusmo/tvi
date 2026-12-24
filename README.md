@@ -12,7 +12,7 @@ Vercel Labs의 [`tui`](https://github.com/vercel-labs/tui)로 순수 TypeScript 
 - **LazyVim 스타일 UI**
   - **Dashboard**: 파일 없이 실행 시 시작 화면 (`[f]` Find Files, `[g]` Live Grep, `[e]` Explorer 등)
   - **Bufferline**: 상단 버퍼 탭바 (수정 표시 `●`, 마우스 클릭 전환, `Tab`/`gt`/`gT`)
-  - **Neo-tree File Explorer** (`<Space>e` / `Ctrl-n`): 디렉터리 트리 탐색, 파일 생성(`a`), 분할 열기(`v`/`s`)
+  - **Neo-tree File Explorer** (`<Space>e` / `Ctrl-n`): 디렉터리 트리 탐색(`j`/`k`/`g`/`G`/카운트), 정렬(`o`+`n`/`t`/`m`/`s`/`r`/`o`, `O` 역순), 파일 생성(`a`), 분할 열기(`v`/`s`)
   - **Telescope Fuzzy Finder** (`<Space>ff` / `Ctrl-p`) & **Live Grep** (`<Space>fg` / `<Space>/`): 퍼지 매칭 + 우측 실시간 구문 강조 프리뷰
   - **Which-Key 팝업**: `<Space>` 입력 시 키바인딩 안내
   - **Lualine 상태바**: 모드 배지, 파일 경로, 검색 매치 수 `[i/N]`, 커서 위치 및 스크롤 비율
