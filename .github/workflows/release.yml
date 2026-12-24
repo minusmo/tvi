@@ -1,0 +1,150 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and release (e.g. v0.1.0-alpha.2)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            target: darwin-arm64
+          - os: ubuntu-latest
+            target: linux-x64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+
+      - name: Install native toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld binutils libc6-dev
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run tests
+        run: npm test
+
+      - name: Static native compile check
+        run: npm run check
+
+      - name: Package native binary
+        run: npm run package
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/tui-nvim-*.tar.gz
+            dist/tui-nvim-*.tar.gz.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare release notes
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          node - <<'NODE'
+          import { readFileSync, writeFileSync } from "node:fs"
+
+          const tag = process.env.TAG
+          const version = tag.replace(/^v/, "")
+          const changelog = readFileSync("CHANGELOG.md", "utf8")
+          const heading = `## ${version}`
+          const start = changelog.indexOf(heading)
+          let section = ""
+          if (start !== -1) {
+            const after = changelog.slice(start + heading.length)
+            const next = after.search(/\n## /)
+            section = (next === -1 ? after : after.slice(0, next)).trim()
+          }
+
+          const isPrerelease = version.includes("-")
+          const header = [
+            isPrerelease
+              ? "> **알파 버전입니다.** 중요한 파일은 버전 관리나 백업이 있는 상태에서 편집하세요. 스왑 파일이 없어서 비정상 종료 시 저장하지 않은 내용은 복구할 수 없습니다."
+              : "",
+            "",
+            "**지원 환경:** macOS 14+ (Apple Silicon `darwin-arm64`), Linux (`linux-x64`). Node.js는 필요 없습니다.",
+            "",
+            "```bash",
+            `# macOS (Apple Silicon)`,
+            `shasum -a 256 -c tui-nvim-${version}-darwin-arm64.tar.gz.sha256`,
+            `tar -xzf tui-nvim-${version}-darwin-arm64.tar.gz`,
+            `xattr -d com.apple.quarantine tui-nvim-${version}-darwin-arm64/tui-nvim  # 브라우저로 받은 경우`,
+            `./tui-nvim-${version}-darwin-arm64/tui-nvim [files...]`,
+            "",
+            `# Linux (x64)`,
+            `sha256sum -c tui-nvim-${version}-linux-x64.tar.gz.sha256`,
+            `tar -xzf tui-nvim-${version}-linux-x64.tar.gz`,
+            `./tui-nvim-${version}-linux-x64/tui-nvim [files...]`,
+            "```",
+            "",
+            `없는 기능과 Neovim과 다른 동작은 [README](https://github.com/minusmo/tvi/blob/${tag}/README.md)를 참고하세요.`,
+            "",
+            section,
+          ]
+            .filter((line, idx) => !(idx === 0 && line === ""))
+            .join("\n")
+
+          writeFileSync("release-notes.md", header + "\n", "utf8")
+          NODE
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG#v}"
+          EXTRA_FLAGS=""
+          if [[ "$VERSION" == *-* ]]; then
+            EXTRA_FLAGS="--prerelease"
+          fi
+          gh release create "$TAG" \
+            dist/tui-nvim-*.tar.gz \
+            dist/tui-nvim-*.tar.gz.sha256 \
+            --title "tui-nvim ${VERSION}" \
+            --notes-file release-notes.md \
+            $EXTRA_FLAGS

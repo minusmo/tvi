@@ -1,5 +1,18 @@
 # 변경 기록
 
+## 0.1.0-alpha.2
+
+### 컬러스킴
+
+- [`minusmo/nvim_new`](https://github.com/minusmo/nvim_new)의 `monochrome` 컬러스킴을 기본 테마로 적용했습니다.
+  - 종이 배경(`#f9f9f9` / `#f6f6f6` / `#e6e6e6`), 6단계 잉크 명도, 반전 검색 하이라이트(`#fafafa` on `#111111` / `#3c3c3c`)
+  - `monochrome` 타이포그래피 계층(키워드/함수/상수 Bold, 주석/문자열/타입 Italic, `MatchParen` Bold + Underline)
+  - `:theme monochrome`, `:colorscheme monochrome`, `--theme monochrome`, `<Space>th` 테마 피커 지원
+
+### 릴리즈 자동화
+
+- 태그(`v*`) 푸시 시 macOS (`darwin-arm64`)와 Linux (`linux-x64`) 네이티브 바이너리를 자동 빌드·배포하는 GitHub Actions 릴리즈 워크플로우를 추가했습니다.
+
 ## 0.1.0-alpha.1
 
 첫 알파 버전입니다. macOS 14 이상, Apple Silicon을 지원합니다.

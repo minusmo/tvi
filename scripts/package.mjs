@@ -45,7 +45,12 @@ for (const file of ["README.md", "CHANGELOG.md", "LICENSE"]) {
   if (existsSync(join(root, file))) cpSync(join(root, file), join(stage, file))
 }
 cpSync(join(root, "node_modules/tui/LICENSE"), join(stage, "licenses/tui.txt"))
-const runtimeLicenses = join(root, `node_modules/@scriptc/runtime-${target}/artifacts/licenses`)
+const scriptcDir = join(root, "node_modules/@scriptc")
+const runtimePkg = readdirSync(scriptcDir).find((entry) => entry === `runtime-${target}` || entry.startsWith(`runtime-${target}-`))
+if (!runtimePkg) {
+  throw new Error(`Could not find @scriptc/runtime-${target} package`)
+}
+const runtimeLicenses = join(scriptcDir, runtimePkg, "artifacts/licenses")
 for (const file of readdirSync(runtimeLicenses)) {
   cpSync(join(runtimeLicenses, file), join(stage, "licenses", file))
 }
